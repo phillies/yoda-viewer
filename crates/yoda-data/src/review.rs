@@ -10,10 +10,12 @@
 //!
 //! An image may appear on several rows; its issues are collected in order.
 //! Paths may optionally start with the root folder's own name (e.g.
-//! `images/train/a.jpg` with an image root of `/data/images`).
+//! `images/train/a.jpg` with an image root of `/data/images`). Label paths
+//! must point to `.txt` files, since saving writes YOLO labels there.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
@@ -75,13 +77,27 @@ impl ReviewList {
         image_root: &Path,
         label_root: &Path,
     ) -> Result<Self, ReviewError> {
+        let file = fs::File::open(csv_path).map_err(|error| ReviewError::Csv {
+            path: csv_path.to_path_buf(),
+            source: error.into(),
+        })?;
+        Self::from_reader(csv_path, file, image_root, label_root)
+    }
+
+    /// Like [`ReviewList::load`], but reads the CSV from `reader` (e.g. an
+    /// uploaded file). `csv_path` is only used for display and error messages.
+    pub fn from_reader(
+        csv_path: &Path,
+        reader: impl Read,
+        image_root: &Path,
+        label_root: &Path,
+    ) -> Result<Self, ReviewError> {
         let csv_error =
             |source| ReviewError::Csv { path: csv_path.to_path_buf(), source };
         let mut reader = csv::ReaderBuilder::new()
             .trim(csv::Trim::All)
             .flexible(true)
-            .from_path(csv_path)
-            .map_err(csv_error)?;
+            .from_reader(reader);
 
         let headers = reader.headers().map_err(csv_error)?.clone();
         let column = |name: &str| {
@@ -127,11 +143,11 @@ impl ReviewList {
                 }
             };
             let label_abs = match field(label_col) {
-                Some(raw_label) => match resolve_under_root(label_root, raw_label) {
-                    Some(path) => path,
-                    None => {
+                Some(raw_label) => match resolve_label(label_root, raw_label) {
+                    Ok(path) => path,
+                    Err(reason) => {
                         list.warnings.push(format!(
-                            "line {line}: label path {raw_label:?} is not a plain relative path, row skipped"
+                            "line {line}: label path {raw_label:?} {reason}, row skipped"
                         ));
                         continue;
                     }
@@ -292,6 +308,19 @@ fn resolve_image(image_root: &Path, raw: &str) -> Result<PathBuf, &'static str> 
     Ok(canonical)
 }
 
+/// Resolve a CSV label path under `label_root`. Only `.txt` files are
+/// accepted, so a review list can never direct label saves at other files.
+fn resolve_label(label_root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
+    let path =
+        resolve_under_root(label_root, raw).ok_or("is not a plain relative path")?;
+    let is_txt =
+        path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("txt"));
+    if !is_txt {
+        return Err("is not a .txt file");
+    }
+    Ok(path)
+}
+
 /// Join a relative CSV path onto `root`, rejecting absolute paths and `..`.
 ///
 /// If the literal join does not exist and the path starts with the root's own
@@ -410,6 +439,34 @@ mod tests {
         let error = load(&data).expect_err("no usable rows");
         assert!(matches!(error, ReviewError::NoImages { rows: 1, .. }), "{error}");
         assert!(error.to_string().contains("not a plain relative path"), "{error}");
+    }
+
+    #[test]
+    fn rejects_label_paths_that_are_not_txt_files() {
+        let data = dataset(
+            &["images/x.jpg", "images/y.jpg"],
+            "image_path,label_path\nx.jpg,classes.yaml\ny.jpg,y.TXT\n",
+        );
+        let list = load(&data).expect("load review list");
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].label_abs, data.labels.join("y.TXT"));
+        assert!(list.warnings[0].contains("not a .txt file"), "{:?}", list.warnings);
+    }
+
+    #[test]
+    fn parses_uploaded_bytes() {
+        let data = dataset(&["images/A/x.jpg"], "unused");
+        let csv = "image_path,issue\nimages/A/x.jpg,from upload\n";
+        let list = ReviewList::from_reader(
+            Path::new("upload.csv"),
+            csv.as_bytes(),
+            &data.images,
+            &data.labels,
+        )
+        .expect("parse uploaded CSV");
+        assert_eq!(list.source, Path::new("upload.csv"));
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].issues, ["from upload"]);
     }
 
     #[test]

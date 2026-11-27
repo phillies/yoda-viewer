@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use axum::extract::{Extension, Query};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Query};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -61,6 +62,8 @@ a { color: inherit; text-decoration: none; }
 .message.warn { background: rgba(255, 180, 84, 0.12); border: 1px solid rgba(255, 180, 84, 0.25); color: #ffd08a; }
 .message.error { background: rgba(255, 88, 88, 0.12); border: 1px solid rgba(255, 88, 88, 0.2); color: #ffb0b0; }
 .message.review ul { margin: 6px 0 0; padding-left: 18px; }
+button.pill, label.pill { color: inherit; font: inherit; cursor: pointer; }
+button.pill:hover, label.pill:hover { background: rgba(255,255,255,0.08); }
 .message.review li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .viewport-wrap { flex: 1; overflow: auto; padding: 18px; }
 .viewport { min-height: 100%; border: 1px solid var(--line); border-radius: 22px; background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); display: flex; align-items: center; justify-content: center; padding: 18px; overflow: hidden; }
@@ -86,19 +89,128 @@ a { color: inherit; text-decoration: none; }
 }
 "#;
 
-const CLASS_INDEX_CACHE_FILE: &str = ".yoda_class_index.json";
-/// Maximum number of skipped-row warnings logged individually for a review CSV.
-const MAX_LOGGED_REVIEW_WARNINGS: usize = 20;
+/// Load/reset buttons for the review list on the server-rendered page.
+const FALLBACK_REVIEW_SCRIPT: &str = r#"
+function yodaReviewFailed(response) {
+  return response.json().then(
+    (body) => alert(body.message || response.statusText),
+    () => alert(response.statusText));
+}
+function yodaUploadReview(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  input.value = '';
+  fetch('/api/review?name=' + encodeURIComponent(file.name), {
+    method: 'PUT', headers: { 'Content-Type': 'text/csv' }, body: file,
+  }).then((response) => response.ok ? location.assign('/') : yodaReviewFailed(response))
+    .catch((error) => alert(error));
+}
+function yodaClearReview() {
+  fetch('/api/review', { method: 'DELETE' })
+    .then((response) => response.ok ? location.reload() : yodaReviewFailed(response))
+    .catch((error) => alert(error));
+}
+"#;
 
-#[derive(Debug, Clone)]
+const CLASS_INDEX_CACHE_FILE: &str = ".yoda_class_index.json";
+/// Maximum number of review CSV warnings logged individually or sent to the UI.
+const MAX_REVIEW_WARNINGS: usize = 20;
+/// Upper bound for an uploaded review CSV (axum's default limit is 2 MiB).
+const MAX_REVIEW_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
 pub struct BackendState {
+    /// Repository for the full dataset (labels at their mirrored location).
     repository: LocalDatasetRepository,
     image_root: PathBuf,
+    view: RwLock<DatasetView>,
+}
+
+/// What the UI currently browses: the full dataset or a review list. A review
+/// list can be set at startup (`--review-csv`) or uploaded and cleared at runtime.
+#[derive(Debug)]
+struct DatasetView {
+    /// Tree and class index served to the UI.
+    active: IndexedTree,
+    review: Option<ActiveReview>,
+    /// The full-dataset tree, set aside while a review list is active. `None`
+    /// if the server started with a review CSV and was not reset since.
+    parked_full: Option<IndexedTree>,
+}
+
+#[derive(Debug)]
+struct IndexedTree {
     flat_index: Arc<FlatIndex>,
-    class_index: Arc<RwLock<ClassIndex>>,
-    /// Set when the server was started with a review CSV: the tree and class
-    /// index then cover only the listed images.
-    review: Option<Arc<ReviewList>>,
+    class_index: ClassIndex,
+}
+
+#[derive(Debug)]
+struct ActiveReview {
+    list: Arc<ReviewList>,
+    /// Repository that reads labels from the paths given in the review CSV.
+    repository: LocalDatasetRepository,
+}
+
+impl IndexedTree {
+    fn full_dataset(image_root: &Path, label_root: &Path) -> Self {
+        let flat_index = scan_dataset_tree(image_root);
+        let class_index =
+            ClassIndex::load_or_build(image_root, label_root, &flat_index);
+        tracing::info!(
+            node_count = flat_index.nodes.len(),
+            image_count = flat_index.image_count,
+            class_index_entries = class_index.entries.len(),
+            "dataset tree ready"
+        );
+        Self { flat_index: Arc::new(flat_index), class_index }
+    }
+}
+
+impl ActiveReview {
+    /// Build the review list's tree and class index (reads its label files).
+    fn build(list: ReviewList, base: &LocalDatasetRepository) -> (IndexedTree, Self) {
+        let tree = IndexedTree {
+            flat_index: Arc::new(list.flat_index()),
+            class_index: list.class_index(),
+        };
+        let repository = base.clone().with_label_overrides(list.label_overrides());
+        (tree, Self { list: Arc::new(list), repository })
+    }
+}
+
+impl DatasetView {
+    fn repository<'a>(
+        &'a self,
+        base: &'a LocalDatasetRepository,
+    ) -> &'a LocalDatasetRepository {
+        self.review.as_ref().map_or(base, |review| &review.repository)
+    }
+
+    /// Record the classes of a freshly saved label file in the class indexes.
+    ///
+    /// `mirrored` tells whether the full dataset reads the same label file,
+    /// i.e. the review CSV did not point this image somewhere else.
+    fn record_saved_classes(
+        &mut self,
+        cache_path: &Path,
+        image_rel: &str,
+        class_ids: Vec<u32>,
+        mirrored: bool,
+    ) {
+        self.active.class_index.entries.insert(image_rel.to_owned(), class_ids.clone());
+        if self.review.is_none() {
+            let _ = self.active.class_index.save_to_disk(cache_path);
+        } else if mirrored {
+            // The active index only covers the review list, so it must not
+            // replace the full-dataset cache. Patch just this image's entry.
+            if let Some(full) = self.parked_full.as_mut() {
+                full.class_index
+                    .entries
+                    .insert(image_rel.to_owned(), class_ids.clone());
+            }
+            let _ = ClassIndex::patch_cache_file(cache_path, image_rel, class_ids);
+        }
+    }
 }
 
 impl BackendState {
@@ -109,46 +221,86 @@ impl BackendState {
             settings.label_base_path = canonical_dir(&settings.label_base_path)?;
         }
         let label_root = settings.label_base_path.clone();
+        let review_csv = settings.review_csv.clone();
+        let repository = LocalDatasetRepository::new(settings);
 
-        let review = settings
-            .review_csv
-            .as_deref()
-            .map(|csv_path| load_review_list(csv_path, &image_root, &label_root))
-            .transpose()?;
-
-        let (flat_index, class_index, repository) = match &review {
-            Some(review) => (
-                review.flat_index(),
-                review.class_index(),
-                LocalDatasetRepository::new(settings)
-                    .with_label_overrides(review.label_overrides()),
-            ),
-            None => {
-                let flat_index = scan_dataset_tree(&image_root);
-                let class_index =
-                    ClassIndex::load_or_build(&image_root, &label_root, &flat_index);
-                (flat_index, class_index, LocalDatasetRepository::new(settings))
+        let view = match review_csv {
+            Some(csv_path) => {
+                let list = ReviewList::load(&csv_path, &image_root, &label_root)
+                    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                log_review_list(&list);
+                let (active, review) = ActiveReview::build(list, &repository);
+                DatasetView { active, review: Some(review), parked_full: None }
             }
+            None => DatasetView {
+                active: IndexedTree::full_dataset(&image_root, &label_root),
+                review: None,
+                parked_full: None,
+            },
         };
-        tracing::info!(
-            node_count = flat_index.nodes.len(),
-            image_count = flat_index.image_count,
-            class_index_entries = class_index.entries.len(),
-            review_mode = review.is_some(),
-            "dataset tree ready"
-        );
 
-        Ok(Self {
-            repository,
-            image_root,
-            flat_index: Arc::new(flat_index),
-            class_index: Arc::new(RwLock::new(class_index)),
-            review,
-        })
+        Ok(Self { repository, image_root, view: RwLock::new(view) })
     }
 
+    fn read_view(&self) -> RwLockReadGuard<'_, DatasetView> {
+        self.view.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_view(&self) -> RwLockWriteGuard<'_, DatasetView> {
+        self.view.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Services that read labels the way the active view does.
     fn services(&self) -> RepositoryBackedAppServices<LocalDatasetRepository> {
-        RepositoryBackedAppServices::new(self.repository.clone())
+        RepositoryBackedAppServices::new(
+            self.read_view().repository(&self.repository).clone(),
+        )
+    }
+
+    fn review_list(&self) -> Option<Arc<ReviewList>> {
+        self.read_view().review.as_ref().map(|review| Arc::clone(&review.list))
+    }
+
+    /// Show only the images of `list`, replacing any previous review list.
+    fn activate_review(&self, list: ReviewList) -> Arc<ReviewList> {
+        log_review_list(&list);
+        let (tree, review) = ActiveReview::build(list, &self.repository);
+        let list = Arc::clone(&review.list);
+
+        let mut view = self.write_view();
+        let previous = std::mem::replace(&mut view.active, tree);
+        if view.review.is_none() {
+            view.parked_full = Some(previous);
+        }
+        view.review = Some(review);
+        list
+    }
+
+    /// Go back to showing the full dataset.
+    fn clear_review(&self) {
+        {
+            let mut view = self.write_view();
+            if view.review.is_none() {
+                return;
+            }
+            if let Some(full) = view.parked_full.take() {
+                view.active = full;
+                view.review = None;
+                tracing::info!("review list cleared; showing the full dataset");
+                return;
+            }
+        }
+
+        // Started with a review CSV: scan the full dataset once, without
+        // blocking other requests while it runs.
+        let full =
+            IndexedTree::full_dataset(&self.image_root, self.repository.label_root());
+        let mut view = self.write_view();
+        if view.review.take().is_some() {
+            view.active = full;
+            view.parked_full = None;
+            tracing::info!("review list cleared; showing the full dataset");
+        }
     }
 }
 
@@ -245,6 +397,18 @@ pub struct ReviewResponse {
     pub source: Option<String>,
     /// Listed images in CSV order.
     pub entries: Vec<ReviewEntryResponse>,
+    /// Total number of problems found while reading the CSV (mostly skipped rows).
+    #[serde(default)]
+    pub warning_count: usize,
+    /// The first few of those problems.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewUploadQuery {
+    /// File name of the uploaded CSV, shown in the UI.
+    name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,31 +579,24 @@ pub async fn serve(overrides: YoDaSettingsOverrides) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_review_list(
-    csv_path: &Path,
-    image_root: &Path,
-    label_root: &Path,
-) -> Result<Arc<ReviewList>, ApiError> {
-    let review = ReviewList::load(csv_path, image_root, label_root)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-
-    for warning in review.warnings.iter().take(MAX_LOGGED_REVIEW_WARNINGS) {
-        tracing::warn!(review_csv = %csv_path.display(), "{warning}");
+fn log_review_list(review: &ReviewList) {
+    let source = review.source.display();
+    for warning in review.warnings.iter().take(MAX_REVIEW_WARNINGS) {
+        tracing::warn!(review_csv = %source, "{warning}");
     }
-    if review.warnings.len() > MAX_LOGGED_REVIEW_WARNINGS {
+    if review.warnings.len() > MAX_REVIEW_WARNINGS {
         tracing::warn!(
-            review_csv = %csv_path.display(),
-            "... and {} more skipped or adjusted rows",
-            review.warnings.len() - MAX_LOGGED_REVIEW_WARNINGS
+            review_csv = %source,
+            "... {} more skipped rows not shown",
+            review.warnings.len() - MAX_REVIEW_WARNINGS
         );
     }
     tracing::info!(
-        review_csv = %csv_path.display(),
+        review_csv = %source,
         image_count = review.entries.len(),
         warning_count = review.warnings.len(),
         "review list loaded; only the listed images will be shown"
     );
-    Ok(Arc::new(review))
 }
 
 fn display_optional_path(path: Option<&Path>) -> String {
@@ -490,7 +647,13 @@ where
         .route("/class-map", get(class_map))
         .route("/color-map", get(color_map))
         .route("/class-index", get(class_index_handler))
-        .route("/review", get(review_handler))
+        .route(
+            "/review",
+            get(review_handler)
+                .put(upload_review)
+                .delete(clear_review)
+                .layer(DefaultBodyLimit::max(MAX_REVIEW_UPLOAD_BYTES)),
+        )
         .layer(Extension(state))
 }
 
@@ -574,18 +737,20 @@ async fn list_children(
 async fn tree_status(
     Extension(state): Extension<Arc<BackendState>>,
 ) -> Json<TreeStatusResponse> {
+    let view = state.read_view();
     Json(TreeStatusResponse {
-        node_count: state.flat_index.nodes.len(),
-        image_count: state.flat_index.image_count,
+        node_count: view.active.flat_index.nodes.len(),
+        image_count: view.active.flat_index.image_count,
     })
 }
 
 async fn tree_flat(
     Extension(state): Extension<Arc<BackendState>>,
 ) -> Json<FlatIndexResponse> {
+    let view = state.read_view();
     Json(FlatIndexResponse {
-        nodes: Arc::clone(&state.flat_index.nodes),
-        image_count: state.flat_index.image_count,
+        nodes: Arc::clone(&view.active.flat_index.nodes),
+        image_count: view.active.flat_index.image_count,
     })
 }
 
@@ -651,24 +816,25 @@ async fn save_labels(
     let image_path = resolve_path(&state.image_root, &query.image_path)?;
     ensure_file(&image_path)?;
     tracing::info!(image_path = %image_path.display(), label_count = payload.labels.len(), "persisting image labels");
-    let services = state.services();
-    services.persist_labels(&image_path, &payload.labels)?;
-
-    // Update class index cache for the modified image.
     let image_rel = dataset_relative_path(&state.image_root, &image_path);
-    let new_class_ids = extract_class_ids(&payload.labels);
-    if let Ok(mut index) = state.class_index.write() {
-        index.entries.insert(image_rel.clone(), new_class_ids.clone());
-        let cache_path = state.repository.label_root().join(CLASS_INDEX_CACHE_FILE);
-        if state.review.is_none() {
-            let _ = index.save_to_disk(&cache_path);
-        } else if uses_mirrored_label(&state, &image_path) {
-            // The in-memory index only covers the review list, so it must not
-            // replace the full-dataset cache. Patch just this image's entry.
-            let _ =
-                ClassIndex::patch_cache_file(&cache_path, &image_rel, new_class_ids);
-        }
-    }
+    let cache_path = state.repository.label_root().join(CLASS_INDEX_CACHE_FILE);
+
+    // Hold the lock for the whole save so the review list cannot be swapped
+    // between choosing the label file and updating the class index.
+    let services = {
+        let mut view = state.write_view();
+        let repository = view.repository(&state.repository).clone();
+        let mirrored = uses_mirrored_label(&repository, &state.image_root, &image_path);
+        let services = RepositoryBackedAppServices::new(repository);
+        services.persist_labels(&image_path, &payload.labels)?;
+        view.record_saved_classes(
+            &cache_path,
+            &image_rel,
+            extract_class_ids(&payload.labels),
+            mirrored,
+        );
+        services
+    };
 
     let loaded = services.load_image(&image_path)?;
     Ok(Json(LabelsResponse {
@@ -700,10 +866,8 @@ async fn color_map(
 async fn class_index_handler(
     Extension(state): Extension<Arc<BackendState>>,
 ) -> Result<Json<ClassIndexResponse>, ApiError> {
-    let index = state
-        .class_index
-        .read()
-        .map_err(|_| ApiError::internal("class index lock poisoned"))?;
+    let view = state.read_view();
+    let index = &view.active.class_index;
     let all_class_ids = index.all_class_ids().into_iter().collect();
     Ok(Json(ClassIndexResponse { entries: index.entries.clone(), all_class_ids }))
 }
@@ -711,14 +875,66 @@ async fn class_index_handler(
 async fn review_handler(
     Extension(state): Extension<Arc<BackendState>>,
 ) -> Json<ReviewResponse> {
-    let Some(review) = state.review.as_deref() else {
-        return Json(ReviewResponse {
+    Json(review_response(state.review_list().as_deref()))
+}
+
+/// Replace the active review list with the uploaded CSV (the request body).
+async fn upload_review(
+    Extension(state): Extension<Arc<BackendState>>,
+    Query(query): Query<ReviewUploadQuery>,
+    body: Bytes,
+) -> Result<Json<ReviewResponse>, ApiError> {
+    let name = query
+        .name
+        .as_deref()
+        .and_then(|name| Path::new(name).file_name())
+        .map_or_else(|| PathBuf::from("uploaded.csv"), PathBuf::from);
+    run_blocking(move || {
+        let list = ReviewList::from_reader(
+            &name,
+            body.as_ref(),
+            &state.image_root,
+            state.repository.label_root(),
+        )
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        let list = state.activate_review(list);
+        Ok(Json(review_response(Some(&list))))
+    })
+    .await
+}
+
+/// Drop the active review list and show the full dataset again.
+async fn clear_review(
+    Extension(state): Extension<Arc<BackendState>>,
+) -> Result<Json<ReviewResponse>, ApiError> {
+    run_blocking(move || {
+        state.clear_review();
+        Ok(Json(review_response(None)))
+    })
+    .await
+}
+
+/// Run file-system heavy work (CSV parsing, label and dataset scans) off the
+/// async runtime.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work).await.map_err(|error| {
+        ApiError::internal(format!("background task failed: {error}"))
+    })?
+}
+
+fn review_response(review: Option<&ReviewList>) -> ReviewResponse {
+    let Some(review) = review else {
+        return ReviewResponse {
             enabled: false,
             source: None,
             entries: Vec::new(),
-        });
+            warning_count: 0,
+            warnings: Vec::new(),
+        };
     };
-    Json(ReviewResponse {
+    ReviewResponse {
         enabled: true,
         source: review
             .source
@@ -732,18 +948,21 @@ async fn review_handler(
                 issues: entry.issues.clone(),
             })
             .collect(),
-    })
+        warning_count: review.warnings.len(),
+        warnings: review.warnings.iter().take(MAX_REVIEW_WARNINGS).cloned().collect(),
+    }
 }
 
 /// Whether the full (non-review) dataset would read the same label file for
 /// this image, i.e. the review CSV did not point it somewhere else.
-fn uses_mirrored_label(state: &BackendState, image_path: &Path) -> bool {
-    let actual = state.repository.label_path_for_image(image_path);
-    let mirrored = map_image_to_label_path(
-        image_path,
-        &state.image_root,
-        state.repository.label_root(),
-    );
+fn uses_mirrored_label(
+    repository: &LocalDatasetRepository,
+    image_root: &Path,
+    image_path: &Path,
+) -> bool {
+    let actual = repository.label_path_for_image(image_path);
+    let mirrored =
+        map_image_to_label_path(image_path, image_root, repository.label_root());
     matches!((actual, mirrored), (Ok(actual), Ok(mirrored)) if actual == mirrored)
 }
 
@@ -769,10 +988,20 @@ fn build_fallback_view(
     state: &BackendState,
     requested_image: Option<&str>,
 ) -> Result<FallbackViewerState, ApiError> {
-    let services = state.services();
+    // One consistent snapshot, even if the review list is swapped meanwhile.
+    let (services, review_list, flat_index) = {
+        let view = state.read_view();
+        (
+            RepositoryBackedAppServices::new(
+                view.repository(&state.repository).clone(),
+            ),
+            view.review.as_ref().map(|review| Arc::clone(&review.list)),
+            Arc::clone(&view.active.flat_index),
+        )
+    };
     let class_map = services.load_class_map()?;
     let color_map = state.repository.color_map()?;
-    let review = state.review.as_deref();
+    let review = review_list.as_deref();
     let selected_image_path = match (requested_image, review) {
         (Some(image_path), _) => Some(resolve_path(&state.image_root, image_path)?),
         (None, Some(review)) => {
@@ -799,11 +1028,7 @@ fn build_fallback_view(
                 .and_then(|path| issues.get(path).copied())
                 .unwrap_or_default();
             (
-                render_flat_tree_html(
-                    &state.flat_index,
-                    selected_rel.as_deref(),
-                    &issues,
-                ),
+                render_flat_tree_html(&flat_index, selected_rel.as_deref(), &issues),
                 Some(review_badge_text(review)),
                 render_issues_html(selected_issues),
             )
@@ -903,6 +1128,8 @@ fn build_fallback_view(
     })
 }
 
+const REVIEW_UPLOAD_HTML: &str = "<label class=\"pill\" title=\"Show only the images listed in a CSV (columns: image_path, label_path, issue)\">Load review CSV<input type=\"file\" accept=\".csv,text/csv\" hidden onchange=\"yodaUploadReview(this)\" /></label>";
+
 fn render_fallback_html(view: &FallbackViewerState) -> String {
     let image_html = match (&view.image_src, &view.overlay_src) {
         (Some(image_src), Some(overlay_src)) => format!(
@@ -935,16 +1162,19 @@ fn render_fallback_html(view: &FallbackViewerState) -> String {
             format!("<div class=\"message error\">{}</div>", escape_html(message))
         })
         .unwrap_or_default();
-    let review_badge_html = view
-        .review_badge
-        .as_ref()
-        .map(|badge| format!("<span class=\"pill\">{}</span>", escape_html(badge)))
-        .unwrap_or_default();
+    let review_badge_html = match &view.review_badge {
+        Some(badge) => format!(
+            "<span class=\"pill\">{}</span>{REVIEW_UPLOAD_HTML}<button class=\"pill\" type=\"button\" onclick=\"yodaClearReview()\">Reset review list</button>",
+            escape_html(badge)
+        ),
+        None => String::from(REVIEW_UPLOAD_HTML),
+    };
 
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>YoDa Rust</title><style>{}</style><script>{}</script></head><body><main class=\"shell\"><aside class=\"panel\"><div class=\"section-title\">Dataset</div><div class=\"tree\">{}</div></aside><section class=\"content\"><div class=\"toolbar\"><span class=\"pill\">Server-rendered fallback</span><span class=\"pill\">Use dx serve for hydrated web UI</span>{}</div>{}{}{}<div class=\"viewport-wrap\"><div class=\"viewport\" data-panzoom-container=\"true\">{}</div></div><div class=\"status\"><span>Image: {}</span><span>Dimensions: {}</span><span>Objects: {}</span><span>Mode: Viewer</span></div></section><aside class=\"panel right\"><div class=\"section-title\">Classes</div><div class=\"legend\">{}</div><div class=\"section-title\">Objects</div><div class=\"objects\">{}</div></aside></main></body></html>",
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>YoDa Rust</title><style>{}</style><script>{}{}</script></head><body><main class=\"shell\"><aside class=\"panel\"><div class=\"section-title\">Dataset</div><div class=\"tree\">{}</div></aside><section class=\"content\"><div class=\"toolbar\"><span class=\"pill\">Server-rendered fallback</span><span class=\"pill\">Use dx serve for hydrated web UI</span>{}</div>{}{}{}<div class=\"viewport-wrap\"><div class=\"viewport\" data-panzoom-container=\"true\">{}</div></div><div class=\"status\"><span>Image: {}</span><span>Dimensions: {}</span><span>Objects: {}</span><span>Mode: Viewer</span></div></section><aside class=\"panel right\"><div class=\"section-title\">Classes</div><div class=\"legend\">{}</div><div class=\"section-title\">Objects</div><div class=\"objects\">{}</div></aside></main></body></html>",
         FALLBACK_CSS,
         PAN_ZOOM_SCRIPT,
+        FALLBACK_REVIEW_SCRIPT,
         view.tree_html,
         review_badge_html,
         status_html,
@@ -1724,6 +1954,163 @@ mod tests {
         let cache = read_cache();
         assert_eq!(cache.entries.len(), 3);
         assert_eq!(cache.entries["train/test2.png"], vec![1]);
+    }
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: impl Into<Body>,
+    ) -> (StatusCode, axum::body::Bytes) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "text/csv")
+                    .body(body.into())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        (status, to_bytes(response.into_body(), usize::MAX).await.expect("body"))
+    }
+
+    async fn tree_paths(app: &axum::Router) -> Vec<String> {
+        let flat: FlatIndexResponse = get_json(app, "/api/tree/flat").await;
+        flat.nodes.iter().map(|node| node.path.clone()).collect()
+    }
+
+    const FULL_TREE: [&str; 5] =
+        ["train", "train/test1.jpg", "train/test2.png", "val", "val/unlisted.jpg"];
+
+    #[tokio::test]
+    async fn uploaded_review_csv_filters_tree_and_reset_restores_full_dataset() {
+        let (temp, settings) = review_dataset();
+        let csv = std::fs::read(settings.review_csv.as_ref().expect("csv"))
+            .expect("read csv");
+        let app = build_api_router(settings_for(&temp)).expect("build router");
+        assert_eq!(tree_paths(&app).await, FULL_TREE);
+
+        let mut upload = csv.clone();
+        upload.extend_from_slice(b"images/nope.jpg,,missing image\n");
+        let (status, body) =
+            send(&app, "PUT", "/api/review?name=..%2Fsecret%2Fissues.csv", upload)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let review: ReviewResponse = serde_json::from_slice(&body).expect("json");
+        assert!(review.enabled);
+        assert_eq!(review.source.as_deref(), Some("issues.csv"));
+        assert_eq!(review.entries.len(), 2);
+        assert_eq!(review.warning_count, 1);
+        assert!(review.warnings[0].contains("nope.jpg"), "{:?}", review.warnings);
+        let fetched: ReviewResponse = get_json(&app, "/api/review").await;
+        assert_eq!(fetched.entries.len(), 2);
+
+        assert_eq!(
+            tree_paths(&app).await,
+            ["train", "train/test1.jpg", "train/test2.png"]
+        );
+        let labels: LabelsResponse =
+            get_json(&app, "/api/labels?image_path=train/test2.png").await;
+        assert!(labels.label_path.ends_with("labels/review/test2.txt"));
+        let index: super::ClassIndexResponse = get_json(&app, "/api/class-index").await;
+        assert_eq!(index.entries.len(), 2);
+
+        // A save made while reviewing must show up in the restored full index.
+        let save = serde_json::to_vec(&SaveLabelsRequest {
+            labels: vec![LabelObject {
+                index: 0,
+                class_id: 9,
+                label_type: yoda_core::LabelType::Bbox,
+                normalized_coords: vec![0.5, 0.5, 0.4, 0.6],
+                pixel_points: Vec::new(),
+                pixel_bbox: yoda_core::PixelBBox::new(0.0, 0.0, 1.0, 1.0),
+                visible: true,
+            }],
+        })
+        .expect("serialize");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/labels?image_path=train/test1.jpg")
+                    .header("content-type", "application/json")
+                    .body(Body::from(save))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (status, body) = send(&app, "DELETE", "/api/review", Body::empty()).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let review: ReviewResponse = serde_json::from_slice(&body).expect("json");
+        assert!(!review.enabled);
+        assert!(!get_json::<ReviewResponse>(&app, "/api/review").await.enabled);
+
+        assert_eq!(tree_paths(&app).await, FULL_TREE);
+        let index: super::ClassIndexResponse = get_json(&app, "/api/class-index").await;
+        assert_eq!(index.entries.len(), 3);
+        assert_eq!(index.entries["train/test1.jpg"], vec![9]);
+        let labels: LabelsResponse =
+            get_json(&app, "/api/labels?image_path=train/test2.png").await;
+        assert!(labels.label_path.ends_with("labels/train/test2.txt"));
+
+        // Resetting again is a no-op.
+        let (status, _) = send(&app, "DELETE", "/api/review", Body::empty()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tree_paths(&app).await, FULL_TREE);
+    }
+
+    #[tokio::test]
+    async fn reset_after_starting_with_review_csv_scans_full_dataset() {
+        let (_temp, settings) = review_dataset();
+        let app = build_api_router(settings).expect("build router");
+        assert_eq!(tree_paths(&app).await.len(), 3);
+
+        let (status, _) = send(&app, "DELETE", "/api/review", Body::empty()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tree_paths(&app).await, FULL_TREE);
+        let index: super::ClassIndexResponse = get_json(&app, "/api/class-index").await;
+        assert_eq!(index.entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn invalid_upload_is_rejected_and_keeps_current_view() {
+        let (_temp, settings) = review_dataset();
+        let app = build_api_router(settings).expect("build router");
+
+        let (status, body) =
+            send(&app, "PUT", "/api/review?name=bad.csv", "path,issue\na.jpg,x\n")
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let message = error["message"].as_str().expect("message");
+        assert!(message.contains("image_path"), "{message}");
+
+        let review: ReviewResponse = get_json(&app, "/api/review").await;
+        assert_eq!(review.source.as_deref(), Some("issues.csv"));
+        assert_eq!(tree_paths(&app).await.len(), 3);
+    }
+
+    #[test]
+    fn fallback_page_offers_review_upload_and_reset() {
+        let temp = sample_dataset();
+        let state = BackendState::from_settings(settings_for(&temp)).expect("state");
+        let html =
+            render_fallback_html(&build_fallback_view(&state, None).expect("view"));
+        assert!(html.contains("yodaUploadReview(this)"));
+        assert!(!html.contains("yodaClearReview()\""));
+
+        let (_temp, settings) = review_dataset();
+        let state = BackendState::from_settings(settings).expect("state");
+        let html =
+            render_fallback_html(&build_fallback_view(&state, None).expect("view"));
+        assert!(html.contains("onclick=\"yodaClearReview()\""));
     }
 
     #[test]

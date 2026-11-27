@@ -87,7 +87,9 @@ Actions: `Navigate`, `ToggleSeg`, `ToggleBbox`, `ToggleClassId`, `ToggleClassNam
 | `POST /api/labels` | Save labels + patch ClassIndex cache |
 | `GET /api/class-index` | `{ entries: {path: [class_ids]}, all_class_ids: [u32] }` |
 | `GET /api/class-map` | `HashMap<u32, String>` from YAML |
-| `GET /api/review` | `{ enabled, source, entries: [{image_path, issues}] }` — review CSV contents (`enabled: false` without one) |
+| `GET /api/review` | `{ enabled, source, entries: [{image_path, issues}], warning_count, warnings }` — active review list (`enabled: false` without one) |
+| `PUT /api/review?name=<file name>` | Body: review CSV. Replaces the active review list (tree, class index, label paths); 400 with the reason if no row resolves |
+| `DELETE /api/review` | Clears the review list and shows the full dataset again (scans it on first use if the server started with a CSV) |
 
 ---
 
@@ -101,7 +103,7 @@ Actions: `Navigate`, `ToggleSeg`, `ToggleBbox`, `ToggleClassId`, `ToggleClassNam
 | `YODA_COLOR_MAP_YAML` | — | Optional int→RGB overrides |
 | `YODA_HOST` | `127.0.0.1` | Bind address |
 | `YODA_PORT` | `8080` | Bind port |
-| `YODA_REVIEW_CSV` | — | Review CSV (`image_path,label_path,issue`); also `--review-csv <path>`. Tree, class index and fallback page then cover only the listed images |
+| `YODA_REVIEW_CSV` | — | Review CSV (`image_path,label_path,issue`); also `--review-csv <path>`. Tree, class index and fallback page then cover only the listed images; the UI can also upload/reset a list at runtime |
 
 Example dataset config is in `example_data/carparts-seg.yaml`.
 

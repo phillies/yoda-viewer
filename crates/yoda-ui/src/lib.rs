@@ -52,9 +52,12 @@ pub const PAN_ZOOM_SCRIPT: &str = r#"
         const nextKey = controller.stage.getAttribute('data-image-key') || '';
         if (nextKey !== controller.imageKey) {
             controller.imageKey = nextKey;
-            controller.zoom = 1;
-            controller.panX = 0;
-            controller.panY = 0;
+            // "Lock view" keeps zoom and position when switching images.
+            if (controller.container.dataset.viewLock !== 'true') {
+                controller.zoom = 1;
+                controller.panX = 0;
+                controller.panY = 0;
+            }
         }
 
         return true;
@@ -216,6 +219,13 @@ pub const DRAW_SCRIPT: &str = r#"
     if (window.__yodaDrawSetup) { return; }
     window.__yodaDrawSetup = true;
 
+    // Previous/next image: arrow keys or W/S, without modifiers (so browser
+    // shortcuts such as Cmd+S keep working).
+    function isNavigationKey(event, arrow, letter) {
+        if (event.ctrlKey || event.metaKey || event.altKey) { return false; }
+        return event.key === arrow || event.key.toLowerCase() === letter;
+    }
+
     // Route keyboard shortcuts to hidden Dioxus buttons so they work without
     // requiring explicit focus on any particular element.
     document.addEventListener('keydown', function (event) {
@@ -227,6 +237,12 @@ pub const DRAW_SCRIPT: &str = r#"
             if (btn) { event.preventDefault(); btn.click(); }
         } else if (event.key === 'Escape') {
             const btn = document.getElementById('yoda-key-escape');
+            if (btn) { event.preventDefault(); btn.click(); }
+        } else if (isNavigationKey(event, 'ArrowDown', 's')) {
+            const btn = document.getElementById('yoda-key-next');
+            if (btn) { event.preventDefault(); btn.click(); }
+        } else if (isNavigationKey(event, 'ArrowUp', 'w')) {
+            const btn = document.getElementById('yoda-key-prev');
             if (btn) { event.preventDefault(); btn.click(); }
         } else if (event.key === 'Enter') {
             const btn = document.getElementById('yoda-key-enter');
@@ -279,7 +295,16 @@ button, select { font: inherit; }
 .status-pill { padding: 8px 12px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); background: rgba(233,223,200,0.04); }
 .status-pill.locked { color: var(--warn); }
 .status-pill.unlocked { color: var(--good); }
-.viewport-wrap { flex: 1; min-height: 0; padding: 18px; overflow: hidden; }
+.viewport-wrap { flex: 1; min-height: 0; padding: 18px; overflow: hidden; position: relative; }
+.view-lock { position: absolute; top: 28px; right: 28px; z-index: 5; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); background: rgba(36, 33, 24, 0.85); color: var(--muted); font-size: 12px; cursor: pointer; }
+.view-lock:hover { color: var(--text); background: var(--panel-3); }
+.view-lock.active { color: var(--text); background: var(--accent); border-color: var(--accent); }
+.view-lock svg { width: 16px; height: 16px; flex: none; }
+.section-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-right: 12px; flex: none; }
+.section-actions { display: flex; gap: 4px; }
+.section-actions button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer; }
+.section-actions button:hover { background: var(--panel-3); }
+.section-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
 .viewport { min-height: 100%; border: 1px solid var(--line); border-radius: 22px; background: var(--panel); display: flex; align-items: center; justify-content: center; padding: 18px; position: relative; }
 .canvas-stage { transform-origin: top left; will-change: transform; }
 .canvas { position: relative; display: inline-block; line-height: 0; max-width: 100%; }
@@ -325,6 +350,13 @@ button, select { font: inherit; }
 .filter-active-badge { color: var(--accent); border-color: rgba(127, 159, 75, 0.42); }
 .draw-hint { color: var(--muted); font-size: 12px; padding: 4px 8px; border-radius: 8px; background: rgba(233,223,200,0.04); border: 1px dashed var(--line); }
 .draw-vertex-count { color: var(--good); font-size: 12px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
+.review-controls { display: flex; gap: 6px; margin: 0 10px 8px; flex: none; }
+.review-button { display: inline-flex; align-items: center; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+.review-button:hover { background: var(--panel-3); }
+.review-button.disabled, .review-button:disabled { opacity: 0.45; cursor: not-allowed; }
+.review-button input { display: none; }
+.review-button.reset { color: var(--warn); border-color: rgba(207,156,90,0.4); }
+.review-warnings { margin: -4px 10px 8px; padding: 0 10px; font-size: 11px; color: var(--muted); cursor: help; flex: none; }
 .review-badge { margin: 0 10px 8px; padding: 6px 10px; border-radius: 10px; font-size: 12px; color: var(--warn); background: rgba(207,156,90,0.10); border: 1px solid rgba(207,156,90,0.3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 .message.review { background: rgba(207,156,90,0.12); border: 1px solid rgba(207,156,90,0.34); color: #f0d3a8; max-height: 30vh; overflow: auto; flex: none; }
 .review-title { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--warn); margin-bottom: 4px; }
@@ -366,6 +398,15 @@ struct ReviewResponse {
     enabled: bool,
     source: Option<String>,
     entries: Vec<ReviewEntryResponse>,
+    #[serde(default)]
+    warning_count: usize,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ErrorResponse {
+    message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -374,13 +415,41 @@ struct ReviewEntryResponse {
     issues: Vec<String>,
 }
 
-/// Active review list (server started with a review CSV).
+/// Active review list (from `--review-csv` or uploaded in the UI).
 #[derive(Debug, Clone, PartialEq)]
 struct ReviewInfo {
     source: String,
     image_count: usize,
-    /// Dataset-relative image path → issue descriptions.
+    /// First listed image (CSV order).
+    first_image: Option<String>,
+    /// Dataset-relative image path → issue descriptions, for every listed image.
     issues: HashMap<String, Vec<String>>,
+    /// Number of problems found while reading the CSV, and the first few of them.
+    warning_count: usize,
+    warnings: Vec<String>,
+}
+
+impl ReviewInfo {
+    fn warnings_tooltip(&self) -> String {
+        let mut text = self.warnings.join("\n");
+        let hidden = self.warning_count.saturating_sub(self.warnings.len());
+        if hidden > 0 {
+            text.push_str(&format!("\n... and {hidden} more (see server log)"));
+        }
+        text
+    }
+}
+
+/// Signals that depend on which images the server shows (full dataset or a
+/// review list). Refreshed together by [`refresh_dataset_view`].
+#[derive(Clone, Copy)]
+struct DatasetSignals {
+    app_state: Signal<AppState>,
+    flat_nodes: Signal<Vec<FlatNode>>,
+    expanded_dirs: Signal<BTreeSet<u32>>,
+    review: Signal<Option<ReviewInfo>>,
+    selected_image_path: Signal<Option<String>>,
+    tree_loading: Signal<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -534,6 +603,87 @@ impl FilteredTree<'_> {
 }
 
 /// Compute the tree rows shown when a class filter is active.
+/// Whether an image passes the class filter (an empty filter passes all).
+fn image_matches_filter(
+    class_index: &HashMap<String, Vec<u32>>,
+    image_path: &str,
+    filter_classes: &BTreeSet<u32>,
+    filter_mode: FilterMode,
+) -> bool {
+    if filter_classes.is_empty() {
+        return true;
+    }
+    let Some(class_ids) = class_index.get(image_path) else {
+        return false;
+    };
+    match filter_mode {
+        FilterMode::Any => class_ids.iter().any(|id| filter_classes.contains(id)),
+        FilterMode::All => filter_classes.iter().all(|id| class_ids.contains(id)),
+    }
+}
+
+/// One image in keyboard-navigation order.
+#[derive(Debug, Clone, PartialEq)]
+struct ImageStop {
+    path: String,
+    /// `false` when the class filter hides it; navigation skips it.
+    matches_filter: bool,
+}
+
+/// Every image in the order the tree lists them, as if all folders were
+/// expanded.
+fn image_order(
+    nodes: &[FlatNode],
+    children_map: &HashMap<Option<u32>, Vec<u32>>,
+    class_index: &HashMap<String, Vec<u32>>,
+    filter_classes: &BTreeSet<u32>,
+    filter_mode: FilterMode,
+) -> Vec<ImageStop> {
+    let children = |parent: Option<u32>| {
+        children_map.get(&parent).into_iter().flatten().rev().copied()
+    };
+    let mut order = Vec::new();
+    let mut stack: Vec<u32> = children(None).collect();
+    while let Some(id) = stack.pop() {
+        let Some(node) = nodes.get(id as usize) else {
+            continue;
+        };
+        match node.kind {
+            NodeKind::Folder => stack.extend(children(Some(id))),
+            NodeKind::Image => order.push(ImageStop {
+                path: node.path.clone(),
+                matches_filter: image_matches_filter(
+                    class_index,
+                    &node.path,
+                    filter_classes,
+                    filter_mode,
+                ),
+            }),
+        }
+    }
+    order
+}
+
+/// The image one step `forward` (or back) from `current`, skipping images
+/// hidden by the class filter. `None` at either end. Without a current
+/// image (or if it is not in the list), starts at the first / last image.
+fn neighbor_image<'a>(
+    order: &'a [ImageStop],
+    current: Option<&str>,
+    forward: bool,
+) -> Option<&'a str> {
+    let position =
+        current.and_then(|path| order.iter().position(|stop| stop.path == path));
+    let visible = |stop: &&ImageStop| stop.matches_filter;
+    let found = match (position, forward) {
+        (Some(index), true) => order[index + 1..].iter().find(visible),
+        (Some(index), false) => order[..index].iter().rev().find(visible),
+        (None, true) => order.iter().find(visible),
+        (None, false) => order.iter().rev().find(visible),
+    };
+    found.map(|stop| stop.path.as_str())
+}
+
 fn compute_filtered_rows(
     nodes: &[FlatNode],
     children_map: &HashMap<Option<u32>, Vec<u32>>,
@@ -548,20 +698,13 @@ fn compute_filtered_rows(
     let matching_image_ids: HashSet<u32> = nodes
         .iter()
         .filter(|node| {
-            if node.kind != NodeKind::Image {
-                return false;
-            }
-            let Some(class_ids) = class_index.get(&node.path) else {
-                return false;
-            };
-            match filter_mode {
-                FilterMode::Any => {
-                    class_ids.iter().any(|id| filter_classes.contains(id))
-                }
-                FilterMode::All => {
-                    filter_classes.iter().all(|id| class_ids.contains(id))
-                }
-            }
+            node.kind == NodeKind::Image
+                && image_matches_filter(
+                    class_index,
+                    &node.path,
+                    filter_classes,
+                    filter_mode,
+                )
         })
         .map(|n| n.id)
         .collect();
@@ -610,36 +753,24 @@ pub fn App(api_base: Option<String>) -> Element {
     let tree_loading = use_signal(|| true);
     let image_loading = use_signal(|| false);
     let review = use_signal(|| None::<ReviewInfo>);
+    let review_busy = use_signal(|| false);
+    // Keep zoom and position when switching images (read by PAN_ZOOM_SCRIPT).
+    let mut view_locked = use_signal(|| false);
+    let dataset = DatasetSignals {
+        app_state,
+        flat_nodes,
+        expanded_dirs,
+        review,
+        selected_image_path,
+        tree_loading,
+    };
 
     {
-        let mut flat_nodes = flat_nodes;
-        let mut tree_loading = tree_loading;
         let mut color_map = color_map;
-        let mut review = review;
         use_effect(move || {
             let api_base_value = api_base();
             spawn(async move {
-                tree_loading.set(true);
-                match fetch_flat_index(&api_base_value).await {
-                    Ok(nodes) => flat_nodes.set(nodes),
-                    Err(error) => set_status_error(app_state, error),
-                }
-
-                match fetch_review(&api_base_value).await {
-                    Ok(Some(info)) => {
-                        // A review list is small and targeted: show it fully expanded.
-                        let folder_ids = flat_nodes
-                            .read()
-                            .iter()
-                            .filter(|node| node.kind == NodeKind::Folder)
-                            .map(|node| node.id)
-                            .collect();
-                        expanded_dirs.set(folder_ids);
-                        review.set(Some(info));
-                    }
-                    Ok(None) => review.set(None),
-                    Err(error) => set_status_error(app_state, error),
-                }
+                refresh_dataset_view(&api_base_value, dataset).await;
 
                 match fetch_class_map(&api_base_value).await {
                     Ok(class_map) => {
@@ -656,22 +787,54 @@ pub fn App(api_base: Option<String>) -> Element {
                     Ok(map) => color_map.set(map),
                     Err(error) => set_status_error(app_state, error),
                 }
-
-                match fetch_class_index(&api_base_value).await {
-                    Ok(entries) => {
-                        let effects = reduce_state(
-                            app_state,
-                            AppAction::ClassIndexLoaded(entries),
-                        );
-                        run_effects(api_base_value.clone(), app_state, effects);
-                    }
-                    Err(error) => set_status_error(app_state, error),
-                }
-
-                tree_loading.set(false);
             });
         });
     }
+
+    let on_review_file = move |event: FormEvent| {
+        let Some(file) = event.files().into_iter().next() else {
+            return;
+        };
+        let api_base_value = api_base();
+        let mut review_busy = review_busy;
+        spawn(async move {
+            review_busy.set(true);
+            let result = match file.read_bytes().await {
+                Ok(bytes) => {
+                    upload_review_csv(&api_base_value, &file.name(), bytes.to_vec())
+                        .await
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            // Clear the picker so choosing the same (edited) file again fires.
+            let _ = document::eval(
+                "const input = document.getElementById('yoda-review-file'); if (input) input.value = '';",
+            );
+            match result {
+                Ok(()) => refresh_dataset_view(&api_base_value, dataset).await,
+                Err(error) => set_status_error(
+                    app_state,
+                    format!("Could not load review CSV: {error}"),
+                ),
+            }
+            review_busy.set(false);
+        });
+    };
+    let on_review_reset = move |_| {
+        let api_base_value = api_base();
+        let mut review_busy = review_busy;
+        spawn(async move {
+            review_busy.set(true);
+            match clear_review(&api_base_value).await {
+                Ok(()) => refresh_dataset_view(&api_base_value, dataset).await,
+                Err(error) => set_status_error(
+                    app_state,
+                    format!("Could not reset review list: {error}"),
+                ),
+            }
+            review_busy.set(false);
+        });
+    };
 
     {
         let selected_image_path = selected_image_path;
@@ -684,7 +847,13 @@ pub fn App(api_base: Option<String>) -> Element {
             let api_base_value = api_base();
             spawn(async move {
                 image_loading.set(true);
-                match fetch_labels(&api_base_value, &image_path).await {
+                let result = fetch_labels(&api_base_value, &image_path).await;
+                // Another image was selected meanwhile (e.g. holding a
+                // navigation key): its own request applies its labels.
+                if selected_image_path.peek().as_deref() != Some(image_path.as_str()) {
+                    return;
+                }
+                match result {
                     Ok(response) => {
                         let loaded = LoadedImage {
                             image_path: PathBuf::from(&response.image_path),
@@ -709,6 +878,40 @@ pub fn App(api_base: Option<String>) -> Element {
     // children_map rebuilds only when flat_nodes changes; visible_rows/filtered_rows rebuild
     // when nodes, expanded state, or filter changes. All are pure client-side, no I/O.
     let children_map = use_memo(move || build_children_map(&flat_nodes.read()));
+    let navigation_order = use_memo(move || {
+        let state = app_state.read();
+        image_order(
+            &flat_nodes.read(),
+            &children_map.read(),
+            &state.class_index,
+            &state.filter_classes,
+            state.filter_mode,
+        )
+    });
+    // Select the previous/next image (keyboard), opening its folders.
+    let step_image = move |forward: bool| {
+        let current = selected_image_path.peek().clone();
+        let order = navigation_order.read();
+        let Some(next) = neighbor_image(&order, current.as_deref(), forward) else {
+            return;
+        };
+        let next = next.to_owned();
+        let ancestors = ancestor_folder_ids(&flat_nodes.peek(), Some(&next));
+        let (mut expanded_dirs, mut selected_image_path) =
+            (expanded_dirs, selected_image_path);
+        if !ancestors.is_subset(&expanded_dirs.peek()) {
+            expanded_dirs.write().extend(ancestors);
+        }
+        selected_image_path.set(Some(next));
+    };
+    // Keep the selected row visible, e.g. after keyboard navigation.
+    use_effect(move || {
+        if selected_image_path().is_some() {
+            let _ = document::eval(
+                "requestAnimationFrame(() => document.querySelector('.tree-row.selected')?.scrollIntoView({ block: 'nearest' }));",
+            );
+        }
+    });
     let visible_rows = use_memo(move || {
         let nodes = flat_nodes.read();
         let map = children_map.read();
@@ -742,7 +945,8 @@ pub fn App(api_base: Option<String>) -> Element {
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_else(|| String::from("no-image"));
     let selected_image_path_value = selected_image_path();
-    let class_ids = sorted_class_ids(&state_value.class_map, &visible_labels);
+    let class_ids =
+        sorted_class_ids(&state_value.class_map, &state_value.current_labels);
     let class_options = class_ids
         .iter()
         .copied()
@@ -790,12 +994,44 @@ pub fn App(api_base: Option<String>) -> Element {
             aside { class: "panel",
                 div { class: "panel-inner",
                     div { class: "section-title", "Dataset" }
+                    div { class: "review-controls",
+                        label {
+                            class: if review_busy() { "review-button disabled" } else { "review-button" },
+                            title: "Show only the images listed in a CSV file (columns: image_path, label_path, issue)",
+                            input {
+                                id: "yoda-review-file",
+                                r#type: "file",
+                                accept: ".csv,text/csv",
+                                disabled: review_busy(),
+                                onchange: on_review_file,
+                            }
+                            if review_value.is_some() { "Load other CSV..." } else { "Load review CSV..." }
+                        }
+                        if review_value.is_some() {
+                            button {
+                                class: "review-button reset",
+                                disabled: review_busy(),
+                                title: "Show the full dataset again",
+                                onclick: on_review_reset,
+                                "Reset"
+                            }
+                        }
+                    }
                     if let Some(review) = review_value.as_ref() {
                         div {
                             class: "review-badge",
                             title: "Only images listed in {review.source} are shown",
                             "Review list: {review.source} ({review.image_count} "
                             if review.image_count == 1 { "image)" } else { "images)" }
+                        }
+                        if review.warning_count > 0 {
+                            div {
+                                class: "review-warnings",
+                                title: review.warnings_tooltip(),
+                                "{review.warning_count} CSV "
+                                if review.warning_count == 1 { "row was" } else { "rows were" }
+                                " skipped or adjusted (hover for details)"
+                            }
                         }
                     }
                     ClassFilterBar {
@@ -964,6 +1200,16 @@ pub fn App(api_base: Option<String>) -> Element {
                         }
                     }
                     button {
+                        id: "yoda-key-next",
+                        style: "display:none;",
+                        onclick: move |_| step_image(true),
+                    }
+                    button {
+                        id: "yoda-key-prev",
+                        style: "display:none;",
+                        onclick: move |_| step_image(false),
+                    }
+                    button {
                         id: "yoda-key-enter",
                         style: "display:none;",
                         onclick: move |_| {
@@ -993,9 +1239,21 @@ pub fn App(api_base: Option<String>) -> Element {
                 }
 
                 div { class: "viewport-wrap",
+                    button {
+                        class: if view_locked() { "view-lock active" } else { "view-lock" },
+                        title: if view_locked() {
+                            "Zoom and position are kept when switching images. Click to reset them for each image again."
+                        } else {
+                            "Click to keep zoom and position when switching images (e.g. to compare the same spot)."
+                        },
+                        onclick: move |_| view_locked.toggle(),
+                        LockIcon { locked: view_locked() }
+                        if view_locked() { "View locked" } else { "Lock view" }
+                    }
                     div {
                         class: "viewport",
                         "data-panzoom-container": "true",
+                        "data-view-lock": if view_locked() { "true" } else { "false" },
                         "data-edit-mode": if is_locked { "locked" } else { "unlocked" },
                         "data-draw-mode": if state_value.interaction_mode == InteractionMode::Draw { "true" } else { "false" },
                         if let Some(image_src) = selected_image_src {
@@ -1077,7 +1335,27 @@ pub fn App(api_base: Option<String>) -> Element {
 
             aside { class: "panel right",
                 div { class: "panel-inner",
-                    div { class: "section-title", "Classes" }
+                    div { class: "section-header",
+                        div { class: "section-title", "Classes" }
+                        div { class: "section-actions",
+                            button {
+                                disabled: state_value.hidden_classes.is_empty(),
+                                onclick: move |_| {
+                                    let effects = reduce_state(app_state, AppAction::SetAllClassesVisibility(true));
+                                    run_effects(api_base(), app_state, effects);
+                                },
+                                "Show all"
+                            }
+                            button {
+                                disabled: class_ids.iter().all(|class_id| state_value.hidden_classes.contains(class_id)),
+                                onclick: move |_| {
+                                    let effects = reduce_state(app_state, AppAction::SetAllClassesVisibility(false));
+                                    run_effects(api_base(), app_state, effects);
+                                },
+                                "Hide all"
+                            }
+                        }
+                    }
                     div { class: "classes-scroll",
                         for class_id in class_ids.iter().copied() {
                             ClassLegendRow {
@@ -1669,10 +1947,10 @@ fn build_endpoint(api_base: &str, path: &str) -> String {
     if api_base.is_empty() {
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some(window) = web_sys::window() {
-                if let Ok(origin) = window.location().origin() {
-                    return format!("{origin}{path}");
-                }
+            if let Some(window) = web_sys::window()
+                && let Ok(origin) = window.location().origin()
+            {
+                return format!("{origin}{path}");
             }
         }
 
@@ -1708,7 +1986,7 @@ async fn fetch_color_map(api_base: &str) -> Result<HashMap<u32, (u8, u8, u8)>, S
         .collect())
 }
 
-/// Returns `None` when the server is not running with a review CSV.
+/// Returns `None` when no review list is active.
 async fn fetch_review(api_base: &str) -> Result<Option<ReviewInfo>, String> {
     let response = fetch_json::<ReviewResponse>(api_base, "/api/review").await?;
     if !response.enabled {
@@ -1717,12 +1995,142 @@ async fn fetch_review(api_base: &str) -> Result<Option<ReviewInfo>, String> {
     Ok(Some(ReviewInfo {
         source: response.source.unwrap_or_else(|| String::from("review CSV")),
         image_count: response.entries.len(),
+        first_image: response.entries.first().map(|entry| entry.image_path.clone()),
         issues: response
             .entries
             .into_iter()
             .map(|entry| (entry.image_path, entry.issues))
             .collect(),
+        warning_count: response.warning_count,
+        warnings: response.warnings,
     }))
+}
+
+/// Make the server show only the images listed in `csv`.
+async fn upload_review_csv(
+    api_base: &str,
+    file_name: &str,
+    csv: Vec<u8>,
+) -> Result<(), String> {
+    let endpoint = build_endpoint(
+        api_base,
+        &format!("/api/review?name={}", urlencoding::encode(file_name)),
+    );
+    let response = reqwest::Client::new()
+        .put(endpoint)
+        .header("content-type", "text/csv")
+        .body(csv)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(error_text(response).await)
+    }
+}
+
+/// Drop the active review list so the server shows the full dataset again.
+async fn clear_review(api_base: &str) -> Result<(), String> {
+    let response = reqwest::Client::new()
+        .delete(build_endpoint(api_base, "/api/review"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(error_text(response).await)
+    }
+}
+
+/// Reload everything that depends on which images the server shows: the
+/// tree, the review list and the class index. Also (re)selects an image, so
+/// its labels are read again from the file the new view uses.
+async fn refresh_dataset_view(api_base: &str, signals: DatasetSignals) {
+    let DatasetSignals {
+        app_state,
+        mut flat_nodes,
+        mut expanded_dirs,
+        mut review,
+        mut selected_image_path,
+        mut tree_loading,
+    } = signals;
+    tree_loading.set(true);
+
+    match fetch_flat_index(api_base).await {
+        Ok(nodes) => flat_nodes.set(nodes),
+        Err(error) => set_status_error(app_state, error),
+    }
+    let review_info = fetch_review(api_base).await.unwrap_or_else(|error| {
+        set_status_error(app_state, error);
+        None
+    });
+
+    let selected = selected_image_path.peek().clone();
+    let next_selection = match &review_info {
+        Some(info)
+            if !selected
+                .as_ref()
+                .is_some_and(|path| info.issues.contains_key(path)) =>
+        {
+            info.first_image.clone()
+        }
+        _ => selected,
+    };
+    // Node ids change with the tree. A review list is small and targeted, so
+    // show it fully expanded; otherwise open just the selected image's folders.
+    let expanded = match &review_info {
+        Some(_) => folder_ids(&flat_nodes.peek()),
+        None => ancestor_folder_ids(&flat_nodes.peek(), next_selection.as_deref()),
+    };
+    expanded_dirs.set(expanded);
+    review.set(review_info);
+    if next_selection.is_some() {
+        selected_image_path.set(next_selection);
+    }
+
+    match fetch_class_index(api_base).await {
+        Ok(entries) => {
+            let effects = reduce_state(app_state, AppAction::ClassIndexLoaded(entries));
+            run_effects(api_base.to_owned(), app_state, effects);
+        }
+        Err(error) => set_status_error(app_state, error),
+    }
+    tree_loading.set(false);
+}
+
+fn folder_ids(nodes: &[FlatNode]) -> BTreeSet<u32> {
+    nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Folder)
+        .map(|node| node.id)
+        .collect()
+}
+
+/// Ids of the folders containing `path`, so that it is visible in the tree.
+/// Relies on `FlatNode::id` being the node's position in `nodes`.
+fn ancestor_folder_ids(nodes: &[FlatNode], path: Option<&str>) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    let mut current = path.and_then(|path| nodes.iter().find(|node| node.path == path));
+    while let Some(parent) =
+        current.and_then(|node| node.parent_id).and_then(|id| nodes.get(id as usize))
+    {
+        ids.insert(parent.id);
+        current = Some(parent);
+    }
+    ids
+}
+
+/// The `message` of a JSON error response, or the raw body / status.
+async fn error_text(response: reqwest::Response) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    match serde_json::from_str::<ErrorResponse>(&body) {
+        Ok(error) if !error.message.is_empty() => error.message,
+        _ if body.is_empty() => status.to_string(),
+        _ => body,
+    }
 }
 
 async fn fetch_class_index(
@@ -1751,7 +2159,7 @@ async fn save_labels(
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(response.text().await.unwrap_or_else(|_| String::from("label save failed")))
+        Err(error_text(response).await)
     }
 }
 
@@ -1762,13 +2170,30 @@ where
     let endpoint = build_endpoint(api_base, path);
     let response = reqwest::get(endpoint).await.map_err(|error| error.to_string())?;
     if !response.status().is_success() {
-        return Err(response
-            .text()
-            .await
-            .unwrap_or_else(|_| String::from("request failed")));
+        return Err(error_text(response).await);
     }
 
     response.json::<T>().await.map_err(|error| error.to_string())
+}
+
+#[component]
+fn LockIcon(locked: bool) -> Element {
+    rsx! {
+        svg {
+            "viewBox": "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            rect { x: "5", y: "11", width: "14", height: "10", rx: "2" }
+            if locked {
+                path { d: "M8 11V7a4 4 0 0 1 8 0v4" }
+            } else {
+                path { d: "M8 11V7a4 4 0 0 1 7.75-1.4" }
+            }
+        }
+    }
 }
 
 #[component]
@@ -1819,7 +2244,10 @@ mod tests {
 
     use yoda_data::{FilterMode, FlatNode, NodeKind};
 
-    use super::{build_children_map, compute_filtered_rows};
+    use super::{
+        ImageStop, ancestor_folder_ids, build_children_map, compute_filtered_rows,
+        folder_ids, image_order, neighbor_image,
+    };
 
     fn node(id: u32, parent_id: Option<u32>, path: &str, kind: NodeKind) -> FlatNode {
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
@@ -1892,5 +2320,60 @@ mod tests {
     fn filtered_tree_any_vs_all() {
         assert_eq!(rows(&[1, 2], FilterMode::Any, &[0, 1, 4]).len(), 6);
         assert!(rows(&[1, 2], FilterMode::All, &[0, 1, 4]).is_empty());
+    }
+
+    #[test]
+    fn tree_expansion_after_switching_views() {
+        let (nodes, _) = sample();
+        assert_eq!(folder_ids(&nodes), BTreeSet::from([0, 1, 4]));
+        assert_eq!(
+            ancestor_folder_ids(&nodes, Some("a/sub/y.jpg")),
+            BTreeSet::from([0, 1])
+        );
+        assert_eq!(ancestor_folder_ids(&nodes, Some("b/z.jpg")), BTreeSet::from([4]));
+        assert!(ancestor_folder_ids(&nodes, Some("gone.jpg")).is_empty());
+        assert!(ancestor_folder_ids(&nodes, None).is_empty());
+    }
+
+    #[test]
+    fn image_order_follows_the_tree_and_marks_filtered_images() {
+        let (nodes, class_index) = sample();
+        let children = build_children_map(&nodes);
+        let order = image_order(
+            &nodes,
+            &children,
+            &class_index,
+            &BTreeSet::from([2]),
+            FilterMode::Any,
+        );
+        let listed: Vec<(&str, bool)> = order
+            .iter()
+            .map(|stop| (stop.path.as_str(), stop.matches_filter))
+            .collect();
+        assert_eq!(
+            listed,
+            [("a/sub/y.jpg", true), ("a/x.jpg", false), ("b/z.jpg", true)]
+        );
+    }
+
+    #[test]
+    fn neighbor_image_skips_filtered_images_and_stops_at_the_ends() {
+        let stop = |path: &str, matches_filter| ImageStop {
+            path: path.into(),
+            matches_filter,
+        };
+        let order = [stop("a", true), stop("b", false), stop("c", true)];
+
+        assert_eq!(neighbor_image(&order, Some("a"), true), Some("c"));
+        assert_eq!(neighbor_image(&order, Some("c"), false), Some("a"));
+        assert_eq!(neighbor_image(&order, Some("c"), true), None);
+        assert_eq!(neighbor_image(&order, Some("a"), false), None);
+        // From an image the filter hides, move on from its position.
+        assert_eq!(neighbor_image(&order, Some("b"), true), Some("c"));
+        assert_eq!(neighbor_image(&order, Some("b"), false), Some("a"));
+        // Nothing selected (or unknown image): start at either end.
+        assert_eq!(neighbor_image(&order, None, true), Some("a"));
+        assert_eq!(neighbor_image(&order, Some("zzz"), false), Some("c"));
+        assert_eq!(neighbor_image(&[], None, true), None);
     }
 }

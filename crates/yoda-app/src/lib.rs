@@ -164,24 +164,51 @@ pub enum AppAction {
     ToggleClassName,
     SetAccessMode(AccessMode),
     SetInteractionMode(InteractionMode),
-    SetClassVisibility { class_id: u32, visible: bool },
-    SetObjectVisibility { label_index: usize, visible: bool },
-    ToggleSelection { label_index: Option<usize> },
-    SelectLabel { label_index: Option<usize> },
+    SetClassVisibility {
+        class_id: u32,
+        visible: bool,
+    },
+    /// Show or hide every class (the class map's, the current image's and
+    /// the class index's), so images opened later follow suit.
+    SetAllClassesVisibility(bool),
+    SetObjectVisibility {
+        label_index: usize,
+        visible: bool,
+    },
+    ToggleSelection {
+        label_index: Option<usize>,
+    },
+    SelectLabel {
+        label_index: Option<usize>,
+    },
     SetDrawClassId(u32),
     AddDrawingVertex(Point),
     CancelDrawing,
     FinishDrawing,
-    ChangeLabelClass { label_index: usize, class_id: u32 },
+    ChangeLabelClass {
+        label_index: usize,
+        class_id: u32,
+    },
     DeleteSelectedLabel,
-    DeleteLabel { label_index: usize },
+    DeleteLabel {
+        label_index: usize,
+    },
     SetZoom(f32),
     ZoomBy(f32),
-    SetPan { x: f32, y: f32 },
-    PanBy { dx: f32, dy: f32 },
+    SetPan {
+        x: f32,
+        y: f32,
+    },
+    PanBy {
+        dx: f32,
+        dy: f32,
+    },
     ResetView,
     ClassIndexLoaded(HashMap<String, Vec<u32>>),
-    SetFilterClass { class_id: u32, selected: bool },
+    SetFilterClass {
+        class_id: u32,
+        selected: bool,
+    },
     ClearClassFilter,
     SetFilterMode(FilterMode),
 }
@@ -355,6 +382,21 @@ pub fn apply_action(
                 state.hidden_classes.remove(&class_id);
             } else {
                 state.hidden_classes.insert(class_id);
+            }
+            ActionResult::applied()
+        }
+        AppAction::SetAllClassesVisibility(visible) => {
+            if visible {
+                state.hidden_classes.clear();
+            } else {
+                let known = state
+                    .class_map
+                    .keys()
+                    .copied()
+                    .chain(state.current_labels.iter().map(|label| label.class_id))
+                    .chain(state.class_index.values().flatten().copied())
+                    .collect::<Vec<_>>();
+                state.hidden_classes.extend(known);
             }
             ActionResult::applied()
         }
@@ -705,6 +747,28 @@ mod tests {
         let visible = state.visible_labels();
         assert!(!visible[0].visible);
         assert!(!visible[1].visible);
+    }
+
+    #[test]
+    fn show_and_hide_all_classes() {
+        let (mut state, loaded) = load_state_for_test();
+        apply_action(&mut state, AppAction::ImageLoaded(loaded)).expect("load state");
+        state.class_map =
+            std::collections::HashMap::from([(7, String::from("unused"))]);
+        state.class_index =
+            std::collections::HashMap::from([(String::from("other.jpg"), vec![9])]);
+
+        apply_action(&mut state, AppAction::SetAllClassesVisibility(false))
+            .expect("hide all");
+        assert!(state.visible_labels().iter().all(|label| !label.visible));
+        for class_id in [7, 9] {
+            assert!(state.hidden_classes.contains(&class_id), "class {class_id}");
+        }
+
+        apply_action(&mut state, AppAction::SetAllClassesVisibility(true))
+            .expect("show all");
+        assert!(state.hidden_classes.is_empty());
+        assert!(state.visible_labels().iter().all(|label| label.visible));
     }
 
     #[test]
