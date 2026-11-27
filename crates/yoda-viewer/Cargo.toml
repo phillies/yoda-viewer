@@ -1,0 +1,22 @@
+[package]
+name = "yoda-viewer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "YOLO Dataset viewer — review and edit Ultralytics YOLO segmentation & bounding-box labels in your browser."
+readme = "../../README.md"
+keywords = ["yolo", "dataset", "annotation", "labels", "viewer"]
+categories = ["command-line-utilities", "visualization"]
+
+[[bin]]
+name = "yoda-viewer"
+path = "src/main.rs"
+
+[dependencies]
+yoda-web = { path = "../yoda-web", features = ["server"] }
+
+[lints]
+workspace = true

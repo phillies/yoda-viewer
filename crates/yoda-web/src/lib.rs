@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
 use yoda_app::AppServices;
 use yoda_app::RepositoryBackedAppServices;
-use yoda_config::YoDaSettings;
+use yoda_config::{
+    CLI_USAGE, CliCommand, YoDaSettings, YoDaSettingsOverrides, parse_cli_args,
+};
 use yoda_core::{LabelObject, RenderOptions, render_labels_to_svg};
 use yoda_data::{
-    ClassIndex, DatasetRepository, FlatIndex, FlatNode, LocalDatasetRepository, TreeNode,
-    extract_class_ids, scan_dataset_tree,
+    ClassIndex, DatasetRepository, FlatIndex, FlatNode, LocalDatasetRepository,
+    NodeKind, ReviewList, TreeNode, extract_class_ids, map_image_to_label_path,
+    scan_dataset_tree,
 };
 use yoda_ui::{PAN_ZOOM_SCRIPT, RootApp};
 
@@ -57,6 +60,8 @@ a { color: inherit; text-decoration: none; }
 .message { margin: 14px 18px 0; padding: 10px 12px; border-radius: 12px; font-size: 13px; }
 .message.warn { background: rgba(255, 180, 84, 0.12); border: 1px solid rgba(255, 180, 84, 0.25); color: #ffd08a; }
 .message.error { background: rgba(255, 88, 88, 0.12); border: 1px solid rgba(255, 88, 88, 0.2); color: #ffb0b0; }
+.message.review ul { margin: 6px 0 0; padding-left: 18px; }
+.message.review li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .viewport-wrap { flex: 1; overflow: auto; padding: 18px; }
 .viewport { min-height: 100%; border: 1px solid var(--line); border-radius: 22px; background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); display: flex; align-items: center; justify-content: center; padding: 18px; overflow: hidden; }
 .canvas-stage { transform-origin: top left; will-change: transform; }
@@ -81,12 +86,19 @@ a { color: inherit; text-decoration: none; }
 }
 "#;
 
+const CLASS_INDEX_CACHE_FILE: &str = ".yoda_class_index.json";
+/// Maximum number of skipped-row warnings logged individually for a review CSV.
+const MAX_LOGGED_REVIEW_WARNINGS: usize = 20;
+
 #[derive(Debug, Clone)]
 pub struct BackendState {
     repository: LocalDatasetRepository,
     image_root: PathBuf,
     flat_index: Arc<FlatIndex>,
     class_index: Arc<RwLock<ClassIndex>>,
+    /// Set when the server was started with a review CSV: the tree and class
+    /// index then cover only the listed images.
+    review: Option<Arc<ReviewList>>,
 }
 
 impl BackendState {
@@ -96,23 +108,42 @@ impl BackendState {
         if settings.label_base_path.exists() {
             settings.label_base_path = canonical_dir(&settings.label_base_path)?;
         }
+        let label_root = settings.label_base_path.clone();
 
-        let flat_index = Arc::new(scan_dataset_tree(&image_root));
+        let review = settings
+            .review_csv
+            .as_deref()
+            .map(|csv_path| load_review_list(csv_path, &image_root, &label_root))
+            .transpose()?;
+
+        let (flat_index, class_index, repository) = match &review {
+            Some(review) => (
+                review.flat_index(),
+                review.class_index(),
+                LocalDatasetRepository::new(settings)
+                    .with_label_overrides(review.label_overrides()),
+            ),
+            None => {
+                let flat_index = scan_dataset_tree(&image_root);
+                let class_index =
+                    ClassIndex::load_or_build(&image_root, &label_root, &flat_index);
+                (flat_index, class_index, LocalDatasetRepository::new(settings))
+            }
+        };
         tracing::info!(
             node_count = flat_index.nodes.len(),
             image_count = flat_index.image_count,
-            "dataset tree scan complete"
+            class_index_entries = class_index.entries.len(),
+            review_mode = review.is_some(),
+            "dataset tree ready"
         );
 
-        let label_root = settings.label_base_path.clone();
-        let class_index = ClassIndex::load_or_build(&image_root, &label_root, &flat_index);
-        tracing::info!(entry_count = class_index.entries.len(), "class index ready");
-
         Ok(Self {
-            repository: LocalDatasetRepository::new(settings),
+            repository,
             image_root,
-            flat_index,
+            flat_index: Arc::new(flat_index),
             class_index: Arc::new(RwLock::new(class_index)),
+            review,
         })
     }
 
@@ -139,6 +170,8 @@ struct ViewerQuery {
 #[derive(Debug, Clone)]
 struct FallbackViewerState {
     tree_html: String,
+    review_badge: Option<String>,
+    review_html: String,
     image_src: Option<String>,
     overlay_src: Option<String>,
     image_name: String,
@@ -202,6 +235,23 @@ pub struct TreeStatusResponse {
 pub struct FlatIndexResponse {
     pub nodes: Arc<[FlatNode]>,
     pub image_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewResponse {
+    /// `true` when the server only shows the images from a review CSV.
+    pub enabled: bool,
+    /// File name of the review CSV.
+    pub source: Option<String>,
+    /// Listed images in CSV order.
+    pub entries: Vec<ReviewEntryResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewEntryResponse {
+    /// Dataset-relative image path (same key as the flat tree index).
+    pub image_path: String,
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +340,133 @@ pub fn build_router(settings: YoDaSettings) -> Result<Router, ApiError> {
     }
 }
 
+/// Blocking entrypoint used by the `yoda-web` and `yoda-viewer` binaries:
+/// parse command-line arguments, build a Tokio runtime and run the server
+/// until shutdown.
+pub fn run() -> anyhow::Result<()> {
+    let mut args = std::env::args();
+    let program = args
+        .next()
+        .as_deref()
+        .and_then(|arg0| Path::new(arg0).file_name()?.to_str().map(str::to_owned))
+        .unwrap_or_else(|| String::from("yoda-web"));
+    let overrides = match parse_cli_args(args)? {
+        CliCommand::Help => {
+            println!("Usage: {program} [OPTIONS]\n\n{CLI_USAGE}");
+            return Ok(());
+        }
+        CliCommand::Run(overrides) => overrides,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(serve(overrides))
+}
+
+/// Initialise tracing, resolve settings and a free port, then serve the app.
+///
+/// `overrides` (e.g. from command-line arguments) take precedence over the
+/// `YODA_*` environment variables.
+pub async fn serve(overrides: YoDaSettingsOverrides) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use tracing_subscriber::EnvFilter;
+
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(env_filter).try_init();
+
+    let cli_address = dioxus_cli_config::fullstack_address_or_localhost();
+    let mut settings =
+        YoDaSettings::from_env().unwrap_or_default().with_overrides(overrides);
+    let host = settings.host.clone().unwrap_or_else(|| cli_address.ip().to_string());
+    let requested_port = std::env::var("YODA_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(cli_address.port());
+    let port = choose_port(&host, requested_port)?;
+    settings.host = Some(host.clone());
+    settings.port = port;
+    if port != requested_port {
+        tracing::warn!(
+            host = %host,
+            requested_port,
+            selected_port = port,
+            "requested yoda-web port was busy; using next available port"
+        );
+    }
+    tracing::info!(
+        host = %host,
+        port,
+        image_root = %settings.image_base_path.display(),
+        label_root = %settings.label_base_path.display(),
+        class_info = %display_optional_path(settings.class_info.as_deref()),
+        color_map = %display_optional_path(settings.color_map.as_deref()),
+        review_csv = %display_optional_path(settings.review_csv.as_deref()),
+        "starting yoda-web server"
+    );
+    let router = build_router(settings)
+        .map_err(|error| anyhow::anyhow!("build yoda-web router: {error:?}"))?;
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .await
+        .with_context(|| format!("bind yoda-web listener on {host}:{port}"))?;
+
+    axum::serve(listener, router.into_make_service())
+        .await
+        .context("run yoda-web server")?;
+
+    Ok(())
+}
+
+fn load_review_list(
+    csv_path: &Path,
+    image_root: &Path,
+    label_root: &Path,
+) -> Result<Arc<ReviewList>, ApiError> {
+    let review = ReviewList::load(csv_path, image_root, label_root)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+
+    for warning in review.warnings.iter().take(MAX_LOGGED_REVIEW_WARNINGS) {
+        tracing::warn!(review_csv = %csv_path.display(), "{warning}");
+    }
+    if review.warnings.len() > MAX_LOGGED_REVIEW_WARNINGS {
+        tracing::warn!(
+            review_csv = %csv_path.display(),
+            "... and {} more skipped or adjusted rows",
+            review.warnings.len() - MAX_LOGGED_REVIEW_WARNINGS
+        );
+    }
+    tracing::info!(
+        review_csv = %csv_path.display(),
+        image_count = review.entries.len(),
+        warning_count = review.warnings.len(),
+        "review list loaded; only the listed images will be shown"
+    );
+    Ok(Arc::new(review))
+}
+
+fn display_optional_path(path: Option<&Path>) -> String {
+    path.map(|path| path.display().to_string())
+        .unwrap_or_else(|| String::from("<none>"))
+}
+
+fn choose_port(host: &str, requested_port: u16) -> anyhow::Result<u16> {
+    use std::net::TcpListener;
+
+    if std::env::var("YODA_PORT").is_ok() {
+        return Ok(requested_port);
+    }
+
+    for port in requested_port..requested_port.saturating_add(20) {
+        if TcpListener::bind((host, port)).is_ok() {
+            return Ok(port);
+        }
+    }
+
+    anyhow::bail!(
+        "no available port found for host {host} in range {}..{}",
+        requested_port,
+        requested_port.saturating_add(20)
+    )
+}
+
 pub fn build_api_router(settings: YoDaSettings) -> Result<Router, ApiError> {
     let state = Arc::new(BackendState::from_settings(settings)?);
     Ok(Router::<FullstackState>::new()
@@ -313,6 +490,7 @@ where
         .route("/class-map", get(class_map))
         .route("/color-map", get(color_map))
         .route("/class-index", get(class_index_handler))
+        .route("/review", get(review_handler))
         .layer(Extension(state))
 }
 
@@ -480,9 +658,16 @@ async fn save_labels(
     let image_rel = dataset_relative_path(&state.image_root, &image_path);
     let new_class_ids = extract_class_ids(&payload.labels);
     if let Ok(mut index) = state.class_index.write() {
-        index.entries.insert(image_rel, new_class_ids);
-        let cache_path = state.repository.label_root().join(".yoda_class_index.json");
-        let _ = index.save_to_disk(&cache_path);
+        index.entries.insert(image_rel.clone(), new_class_ids.clone());
+        let cache_path = state.repository.label_root().join(CLASS_INDEX_CACHE_FILE);
+        if state.review.is_none() {
+            let _ = index.save_to_disk(&cache_path);
+        } else if uses_mirrored_label(&state, &image_path) {
+            // The in-memory index only covers the review list, so it must not
+            // replace the full-dataset cache. Patch just this image's entry.
+            let _ =
+                ClassIndex::patch_cache_file(&cache_path, &image_rel, new_class_ids);
+        }
     }
 
     let loaded = services.load_image(&image_path)?;
@@ -520,10 +705,46 @@ async fn class_index_handler(
         .read()
         .map_err(|_| ApiError::internal("class index lock poisoned"))?;
     let all_class_ids = index.all_class_ids().into_iter().collect();
-    Ok(Json(ClassIndexResponse {
-        entries: index.entries.clone(),
-        all_class_ids,
-    }))
+    Ok(Json(ClassIndexResponse { entries: index.entries.clone(), all_class_ids }))
+}
+
+async fn review_handler(
+    Extension(state): Extension<Arc<BackendState>>,
+) -> Json<ReviewResponse> {
+    let Some(review) = state.review.as_deref() else {
+        return Json(ReviewResponse {
+            enabled: false,
+            source: None,
+            entries: Vec::new(),
+        });
+    };
+    Json(ReviewResponse {
+        enabled: true,
+        source: review
+            .source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        entries: review
+            .entries
+            .iter()
+            .map(|entry| ReviewEntryResponse {
+                image_path: entry.image_path.clone(),
+                issues: entry.issues.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// Whether the full (non-review) dataset would read the same label file for
+/// this image, i.e. the review CSV did not point it somewhere else.
+fn uses_mirrored_label(state: &BackendState, image_path: &Path) -> bool {
+    let actual = state.repository.label_path_for_image(image_path);
+    let mirrored = map_image_to_label_path(
+        image_path,
+        &state.image_root,
+        state.repository.label_root(),
+    );
+    matches!((actual, mirrored), (Ok(actual), Ok(mirrored)) if actual == mirrored)
 }
 
 async fn render_fallback_viewer(
@@ -551,9 +772,13 @@ fn build_fallback_view(
     let services = state.services();
     let class_map = services.load_class_map()?;
     let color_map = state.repository.color_map()?;
-    let selected_image_path = match requested_image {
-        Some(image_path) => Some(resolve_path(&state.image_root, image_path)?),
-        None => find_first_image(&state.image_root)?,
+    let review = state.review.as_deref();
+    let selected_image_path = match (requested_image, review) {
+        (Some(image_path), _) => Some(resolve_path(&state.image_root, image_path)?),
+        (None, Some(review)) => {
+            review.entries.first().map(|entry| entry.image_abs.clone())
+        }
+        (None, None) => find_first_image(&state.image_root)?,
     };
 
     let loaded = if let Some(image_path) = selected_image_path.as_deref() {
@@ -563,11 +788,36 @@ fn build_fallback_view(
         None
     };
 
-    let tree_html = render_tree_html(
-        &state.repository,
-        &state.image_root,
-        loaded.as_ref().map(|loaded| loaded.image_path.as_path()),
-    )?;
+    let selected_rel = loaded
+        .as_ref()
+        .map(|loaded| dataset_relative_path(&state.image_root, &loaded.image_path));
+    let (tree_html, review_badge, review_html) = match review {
+        Some(review) => {
+            let issues = review.issues_by_image();
+            let selected_issues = selected_rel
+                .as_deref()
+                .and_then(|path| issues.get(path).copied())
+                .unwrap_or_default();
+            (
+                render_flat_tree_html(
+                    &state.flat_index,
+                    selected_rel.as_deref(),
+                    &issues,
+                ),
+                Some(review_badge_text(review)),
+                render_issues_html(selected_issues),
+            )
+        }
+        None => (
+            render_tree_html(
+                &state.repository,
+                &state.image_root,
+                loaded.as_ref().map(|loaded| loaded.image_path.as_path()),
+            )?,
+            None,
+            String::new(),
+        ),
+    };
 
     let (
         image_src,
@@ -639,6 +889,8 @@ fn build_fallback_view(
 
     Ok(FallbackViewerState {
         tree_html,
+        review_badge,
+        review_html,
         image_src,
         overlay_src,
         image_name,
@@ -683,14 +935,21 @@ fn render_fallback_html(view: &FallbackViewerState) -> String {
             format!("<div class=\"message error\">{}</div>", escape_html(message))
         })
         .unwrap_or_default();
+    let review_badge_html = view
+        .review_badge
+        .as_ref()
+        .map(|badge| format!("<span class=\"pill\">{}</span>", escape_html(badge)))
+        .unwrap_or_default();
 
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>YoDa Rust</title><style>{}</style><script>{}</script></head><body><main class=\"shell\"><aside class=\"panel\"><div class=\"section-title\">Dataset</div><div class=\"tree\">{}</div></aside><section class=\"content\"><div class=\"toolbar\"><span class=\"pill\">Server-rendered fallback</span><span class=\"pill\">Use dx serve for hydrated web UI</span></div>{}{}<div class=\"viewport-wrap\"><div class=\"viewport\" data-panzoom-container=\"true\">{}</div></div><div class=\"status\"><span>Image: {}</span><span>Dimensions: {}</span><span>Objects: {}</span><span>Mode: Viewer</span></div></section><aside class=\"panel right\"><div class=\"section-title\">Classes</div><div class=\"legend\">{}</div><div class=\"section-title\">Objects</div><div class=\"objects\">{}</div></aside></main></body></html>",
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>YoDa Rust</title><style>{}</style><script>{}</script></head><body><main class=\"shell\"><aside class=\"panel\"><div class=\"section-title\">Dataset</div><div class=\"tree\">{}</div></aside><section class=\"content\"><div class=\"toolbar\"><span class=\"pill\">Server-rendered fallback</span><span class=\"pill\">Use dx serve for hydrated web UI</span>{}</div>{}{}{}<div class=\"viewport-wrap\"><div class=\"viewport\" data-panzoom-container=\"true\">{}</div></div><div class=\"status\"><span>Image: {}</span><span>Dimensions: {}</span><span>Objects: {}</span><span>Mode: Viewer</span></div></section><aside class=\"panel right\"><div class=\"section-title\">Classes</div><div class=\"legend\">{}</div><div class=\"section-title\">Objects</div><div class=\"objects\">{}</div></aside></main></body></html>",
         FALLBACK_CSS,
         PAN_ZOOM_SCRIPT,
         view.tree_html,
+        review_badge_html,
         status_html,
         error_html,
+        view.review_html,
         image_html,
         escape_html(&view.image_name),
         escape_html(&view.dimensions_text),
@@ -761,6 +1020,92 @@ fn render_tree_entry_html(
         image_icon_svg(),
         label,
     ))
+}
+
+fn review_badge_text(review: &ReviewList) -> String {
+    let file_name = review
+        .source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let count = review.entries.len();
+    let noun = if count == 1 { "image" } else { "images" };
+    format!("Review list: {file_name} ({count} {noun})")
+}
+
+fn render_issues_html(issues: &[String]) -> String {
+    if issues.is_empty() {
+        return String::new();
+    }
+    let items = issues
+        .iter()
+        .map(|issue| format!("<li>{}</li>", escape_html(issue)))
+        .collect::<String>();
+    let title = if issues.len() == 1 { "Issue" } else { "Issues" };
+    format!(
+        "<div class=\"message warn review\"><strong>{title}</strong><ul>{items}</ul></div>"
+    )
+}
+
+/// Render the tree from the in-memory flat index (used in review mode, where
+/// the tree must contain only the listed images).
+fn render_flat_tree_html(
+    index: &FlatIndex,
+    selected: Option<&str>,
+    issues: &std::collections::HashMap<&str, &[String]>,
+) -> String {
+    fn render(
+        parent: Option<u32>,
+        children: &std::collections::HashMap<Option<u32>, Vec<&FlatNode>>,
+        selected: Option<&str>,
+        issues: &std::collections::HashMap<&str, &[String]>,
+        html: &mut String,
+    ) {
+        for node in children.get(&parent).into_iter().flatten() {
+            let label = escape_html(&node.name);
+            match node.kind {
+                NodeKind::Folder => {
+                    html.push_str(&format!(
+                        "<details open><summary><span class=\"icon\">{}</span><span>{}</span></summary><div class=\"tree-children\">",
+                        folder_icon_svg(),
+                        label,
+                    ));
+                    render(Some(node.id), children, selected, issues, html);
+                    html.push_str("</div></details>");
+                }
+                NodeKind::Image => {
+                    let href =
+                        format!("/?image_path={}", urlencoding::encode(&node.path));
+                    let class = if selected == Some(node.path.as_str()) {
+                        "selected"
+                    } else {
+                        ""
+                    };
+                    let title = issues
+                        .get(node.path.as_str())
+                        .map(|issues| issues.join("\n"))
+                        .unwrap_or_default();
+                    html.push_str(&format!(
+                        "<a class=\"{}\" href=\"{}\" title=\"{}\"><span class=\"icon\">{}</span><span>{}</span></a>",
+                        class,
+                        escape_attr(&href),
+                        escape_attr(&title),
+                        image_icon_svg(),
+                        label,
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut children: std::collections::HashMap<Option<u32>, Vec<&FlatNode>> =
+        std::collections::HashMap::new();
+    for node in index.nodes.iter() {
+        children.entry(node.parent_id).or_default().push(node);
+    }
+    let mut html = String::new();
+    render(None, &children, selected, issues, &mut html);
+    html
 }
 
 fn render_class_legend_html(
@@ -996,8 +1341,9 @@ mod tests {
     use yoda_core::LabelObject;
 
     use super::{
-        ClassMapResponse, ColorMapResponse, HealthResponse, LabelsResponse,
-        SaveLabelsRequest, TreeNodesResponse, build_api_router,
+        BackendState, ClassMapResponse, ColorMapResponse, FlatIndexResponse,
+        HealthResponse, LabelsResponse, ReviewResponse, SaveLabelsRequest,
+        TreeNodesResponse, build_api_router, build_fallback_view, render_fallback_html,
     };
 
     fn sample_dataset() -> TempDir {
@@ -1029,6 +1375,7 @@ mod tests {
             color_map: None,
             host: Some(String::from("127.0.0.1")),
             port: 8080,
+            review_csv: None,
         }
     }
 
@@ -1214,5 +1561,202 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        app: &axum::Router,
+        uri: &str,
+    ) -> T {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+        let body =
+            to_bytes(response.into_body(), usize::MAX).await.expect("body bytes");
+        serde_json::from_slice(&body).expect("parse json")
+    }
+
+    /// Dataset with an extra unlisted image and a review CSV that uses the
+    /// `images/` / `labels/` prefixed path style and a custom label location.
+    fn review_dataset() -> (TempDir, YoDaSettings) {
+        let temp = sample_dataset();
+        let image = image::RgbImage::from_pixel(64, 48, image::Rgb([0, 0, 0]));
+        std::fs::create_dir_all(temp.path().join("images/val")).expect("mkdir");
+        image.save(temp.path().join("images/val/unlisted.jpg")).expect("save");
+        std::fs::create_dir_all(temp.path().join("labels/review")).expect("mkdir");
+        std::fs::write(
+            temp.path().join("labels/review/test2.txt"),
+            "5 0.5 0.5 0.2 0.2\n",
+        )
+        .expect("write custom label");
+        let csv = temp.path().join("issues.csv");
+        std::fs::write(
+            &csv,
+            "image_path,label_path,issue\n\
+             images/train/test2.png,labels/review/test2.txt,\"[high] arm: degenerate polygon (fill 0.001, area 42 px2)\"\n\
+             images/train/test1.jpg,labels/train/test1.txt,<b>needs check</b>\n\
+             images/train/test2.png,labels/review/test2.txt,second issue\n",
+        )
+        .expect("write csv");
+        let settings = YoDaSettings { review_csv: Some(csv), ..settings_for(&temp) };
+        (temp, settings)
+    }
+
+    #[tokio::test]
+    async fn review_mode_only_lists_csv_images_and_exposes_issues() {
+        let (_temp, settings) = review_dataset();
+        let app = build_api_router(settings).expect("build router");
+
+        let flat: FlatIndexResponse = get_json(&app, "/api/tree/flat").await;
+        let paths: Vec<&str> =
+            flat.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert_eq!(paths, ["train", "train/test1.jpg", "train/test2.png"]);
+        assert_eq!(flat.image_count, 2);
+
+        let review: ReviewResponse = get_json(&app, "/api/review").await;
+        assert!(review.enabled);
+        assert_eq!(review.source.as_deref(), Some("issues.csv"));
+        assert_eq!(review.entries.len(), 2);
+        assert_eq!(review.entries[0].image_path, "train/test2.png");
+        assert_eq!(
+            review.entries[0].issues,
+            [
+                "[high] arm: degenerate polygon (fill 0.001, area 42 px2)",
+                "second issue"
+            ]
+        );
+
+        // Labels come from the label_path given in the CSV.
+        let labels: LabelsResponse =
+            get_json(&app, "/api/labels?image_path=train/test2.png").await;
+        assert!(
+            labels.label_path.ends_with("labels/review/test2.txt"),
+            "{}",
+            labels.label_path
+        );
+        assert_eq!(labels.labels.len(), 1);
+        assert_eq!(labels.labels[0].class_id, 5);
+
+        let index: super::ClassIndexResponse = get_json(&app, "/api/class-index").await;
+        assert_eq!(index.entries.len(), 2);
+        assert_eq!(index.entries["train/test2.png"], vec![5]);
+    }
+
+    #[tokio::test]
+    async fn review_endpoint_is_disabled_without_csv() {
+        let temp = sample_dataset();
+        let app = build_api_router(settings_for(&temp)).expect("build router");
+        let review: ReviewResponse = get_json(&app, "/api/review").await;
+        assert!(!review.enabled);
+        assert!(review.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_mode_save_keeps_full_class_index_cache() {
+        let (temp, settings) = review_dataset();
+        // Build the full-dataset cache first, as a normal start would.
+        let _full = build_api_router(settings_for(&temp)).expect("build full router");
+        let cache_path = temp.path().join("labels/.yoda_class_index.json");
+        let read_cache = || -> super::ClassIndex {
+            serde_json::from_str(
+                &std::fs::read_to_string(&cache_path).expect("read cache"),
+            )
+            .expect("parse cache")
+        };
+        assert_eq!(read_cache().entries.len(), 3);
+
+        let app = build_api_router(settings).expect("build review router");
+        assert_eq!(
+            read_cache().entries.len(),
+            3,
+            "starting in review mode must not prune the cache"
+        );
+
+        let save = |image_path: &'static str, class_id: u32| {
+            let app = app.clone();
+            async move {
+                let body = serde_json::to_vec(&SaveLabelsRequest {
+                    labels: vec![LabelObject {
+                        index: 0,
+                        class_id,
+                        label_type: yoda_core::LabelType::Bbox,
+                        normalized_coords: vec![0.5, 0.5, 0.4, 0.6],
+                        pixel_points: Vec::new(),
+                        pixel_bbox: yoda_core::PixelBBox::new(0.0, 0.0, 1.0, 1.0),
+                        visible: true,
+                    }],
+                })
+                .expect("serialize");
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("PUT")
+                            .uri(format!("/api/labels?image_path={image_path}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+
+        // Mirrored label path: the full cache entry is patched in place.
+        save("train/test1.jpg", 7).await;
+        let cache = read_cache();
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.entries["train/test1.jpg"], vec![7]);
+
+        // Custom label path: written to the CSV's label file; the full cache
+        // (which tracks labels/train/test2.txt) is left alone.
+        save("train/test2.png", 8).await;
+        let written =
+            std::fs::read_to_string(temp.path().join("labels/review/test2.txt"))
+                .expect("read custom label");
+        assert!(written.starts_with("8 "), "{written}");
+        let original =
+            std::fs::read_to_string(temp.path().join("labels/train/test2.txt"))
+                .expect("read mirrored label");
+        assert!(original.starts_with("1 "), "{original}");
+        let cache = read_cache();
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.entries["train/test2.png"], vec![1]);
+    }
+
+    #[test]
+    fn review_mode_fallback_page_shows_only_listed_images_and_escaped_issues() {
+        let (_temp, settings) = review_dataset();
+        let state = BackendState::from_settings(settings).expect("state");
+
+        let html =
+            render_fallback_html(&build_fallback_view(&state, None).expect("view"));
+        assert!(html.contains("Review list: issues.csv (2 images)"));
+        assert!(!html.contains("unlisted.jpg"));
+        assert!(html.contains("test1.jpg") && html.contains("test2.png"));
+        // First CSV entry is opened by default, with its issues shown.
+        assert!(html.contains("[high] arm: degenerate polygon"));
+        assert!(html.contains("<li>second issue</li>"));
+
+        let html = render_fallback_html(
+            &build_fallback_view(&state, Some("train/test1.jpg")).expect("view"),
+        );
+        assert!(html.contains("&lt;b&gt;needs check&lt;/b&gt;"));
+        assert!(!html.contains("<b>needs check</b>"));
+    }
+
+    #[test]
+    fn invalid_review_csv_fails_startup_with_reason() {
+        let temp = sample_dataset();
+        let csv = temp.path().join("bad.csv");
+        std::fs::write(&csv, "image_path\nnope/missing.jpg\n").expect("write csv");
+        let error = BackendState::from_settings(YoDaSettings {
+            review_csv: Some(csv),
+            ..settings_for(&temp)
+        })
+        .expect_err("startup should fail");
+        assert!(format!("{error:?}").contains("was not found"), "{error:?}");
     }
 }

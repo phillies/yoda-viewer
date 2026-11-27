@@ -1,8 +1,10 @@
 mod class_index;
+mod review;
 
 pub use class_index::{
     ClassIndex, FilterMode, extract_class_ids, extract_class_ids_from_label_file,
 };
+pub use review::{ReviewEntry, ReviewError, ReviewList};
 
 use std::collections::HashMap;
 use std::fs;
@@ -104,11 +106,24 @@ pub trait DatasetRepository {
 #[derive(Debug, Clone)]
 pub struct LocalDatasetRepository {
     settings: YoDaSettings,
+    /// Image path → label path for images whose label does not live at the
+    /// mirrored location (e.g. paths given explicitly in a review CSV).
+    label_overrides: Arc<HashMap<PathBuf, PathBuf>>,
 }
 
 impl LocalDatasetRepository {
     pub fn new(settings: YoDaSettings) -> Self {
-        Self { settings }
+        Self { settings, label_overrides: Arc::default() }
+    }
+
+    /// Use explicit label paths for the given images instead of mirroring the
+    /// image path under the label root.
+    pub fn with_label_overrides(
+        mut self,
+        overrides: HashMap<PathBuf, PathBuf>,
+    ) -> Self {
+        self.label_overrides = Arc::new(overrides);
+        self
     }
 
     pub fn image_root(&self) -> &Path {
@@ -123,6 +138,9 @@ impl LocalDatasetRepository {
         &self,
         image_path: &Path,
     ) -> Result<PathBuf, RepositoryError> {
+        if let Some(label_path) = self.label_overrides.get(image_path) {
+            return Ok(label_path.clone());
+        }
         map_image_to_label_path(image_path, self.image_root(), self.label_root())
     }
 }
@@ -376,7 +394,7 @@ fn scan_dir_flat(
     }
 }
 
-fn dataset_relative_path(root: &Path, path: &Path) -> String {
+pub(crate) fn dataset_relative_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .components()
@@ -626,6 +644,7 @@ mod tests {
             color_map: None,
             host: None,
             port: 8080,
+            review_csv: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let label_path = repository
@@ -644,6 +663,7 @@ mod tests {
             color_map: None,
             host: None,
             port: 8080,
+            review_csv: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let labels = repository
@@ -662,6 +682,7 @@ mod tests {
             color_map: None,
             host: None,
             port: 8080,
+            review_csv: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let image_path = temp.path().join("images/train/test2.png");
@@ -671,6 +692,36 @@ mod tests {
         let written = fs::read_to_string(temp.path().join("labels/train/test2.txt"))
             .expect("read saved labels");
         assert!(written.starts_with("9 "));
+    }
+
+    #[test]
+    fn repository_label_overrides_take_precedence() {
+        let temp = sample_dataset();
+        let image_path = temp.path().join("images/train/test1.jpg");
+        let custom_label = temp.path().join("elsewhere/custom.txt");
+        fs::create_dir_all(custom_label.parent().expect("parent")).expect("mkdir");
+        fs::write(&custom_label, "4 0.5 0.5 0.2 0.2\n").expect("write custom label");
+        let repository = LocalDatasetRepository::new(YoDaSettings {
+            image_base_path: temp.path().join("images"),
+            label_base_path: temp.path().join("labels"),
+            ..YoDaSettings::default()
+        })
+        .with_label_overrides([(image_path.clone(), custom_label.clone())].into());
+
+        assert_eq!(
+            repository.label_path_for_image(&image_path).expect("label"),
+            custom_label
+        );
+        let labels = repository.load_labels(&image_path).expect("load labels");
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].class_id, 4);
+        // Images without an override still use the mirrored path.
+        assert_eq!(
+            repository
+                .label_path_for_image(&temp.path().join("images/train/test2.png"))
+                .expect("label"),
+            temp.path().join("labels/train/test2.txt")
+        );
     }
 
     #[test]

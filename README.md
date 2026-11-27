@@ -4,7 +4,7 @@ YOLO Dataset viewer — review and edit Ultralytics YOLO segmentation & bounding
 ## Build & Run
 
 ### Requirements
-- Rust 1.85+
+- Rust 1.89+
 - `dx` CLI (Dioxus): `cargo install dioxus-cli`
 
 ### Web App
@@ -29,6 +29,7 @@ All settings are read from environment variables (or a `.env` file):
 | `YODA_COLOR_MAP_YAML` | Path to a color-map YAML (`class_id: "#RRGGBB"`) | — |
 | `YODA_HOST` | Host for the web server | `127.0.0.1` |
 | `YODA_PORT` | Port for the web server | `8080` |
+| `YODA_REVIEW_CSV` | Review CSV: only show the images it lists (see [Review list](#review-list-csv)). Same as `--review-csv` | — |
 
 ## Features
 
@@ -48,6 +49,24 @@ All settings are read from environment variables (or a `.env` file):
   - An **eye icon** (👁) to toggle visibility of that single object.
   - A **class dropdown** to reassign the object to a different class. Changes are **saved to disk** immediately.
   - A **type badge** (`[poly]` for segmentation, `[bbox]` for bounding box).
+
+### Review list (CSV)
+Start the server with a CSV to review a specific set of images (e.g. the output of a label QA script) instead of the whole dataset:
+
+```bash
+cargo run -p yoda-web --features server -- --review-csv issues.csv
+# or: YODA_REVIEW_CSV=issues.csv cargo run -p yoda-web --features server
+```
+
+```csv
+image_path,label_path,issue
+images/A66/seq_01/seq_01_000122.jpg,labels/A66/seq_01/seq_01_000122.txt,"[high] gpu_static_arm: degenerate polygon (fill 0.001, area 42 px2)"
+```
+
+- `image_path` (required) is relative to `YODA_IMAGE_BASE_PATH`, `label_path` (optional) to `YODA_LABEL_BASE_PATH`. A leading folder matching the root's own name is accepted too, so `images/A66/...` works with `YODA_IMAGE_BASE_PATH=/data/images`. Without `label_path`, the usual mirrored label path is used.
+- `issue` (optional) is shown above the image and as a tooltip in the tree. An image listed on several rows shows all of its issues.
+- The tree contains only the listed images (folders expanded). The class filter, editing and saving work as usual; labels are written to the CSV's `label_path`.
+- Rows whose image cannot be found are skipped with a warning in the server log; startup fails if no row resolves.
 
 ### Editing
 - **Change class**: select a new class from the dropdown next to any object — the label file is updated on disk automatically.

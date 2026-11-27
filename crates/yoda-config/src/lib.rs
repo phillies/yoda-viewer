@@ -15,6 +15,9 @@ pub struct YoDaSettings {
     pub color_map: Option<PathBuf>,
     pub host: Option<String>,
     pub port: u16,
+    /// Optional CSV listing the images (and label files) to review. When set,
+    /// only the listed images are shown instead of the whole dataset.
+    pub review_csv: Option<PathBuf>,
 }
 
 impl Default for YoDaSettings {
@@ -26,6 +29,7 @@ impl Default for YoDaSettings {
             color_map: None,
             host: None,
             port: 8080,
+            review_csv: None,
         }
     }
 }
@@ -38,6 +42,7 @@ pub struct YoDaSettingsOverrides {
     pub color_map: Option<PathBuf>,
     pub host: Option<String>,
     pub port: Option<u16>,
+    pub review_csv: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,8 @@ pub struct YoDaConfig {
 pub enum ConfigError {
     #[error("invalid YODA_PORT value {value:?}")]
     InvalidPort { value: String },
+    #[error("{message}\n\nFor more information, try '--help'.")]
+    InvalidArgument { message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -74,8 +81,12 @@ impl YoDaSettings {
             let key = key.into();
             let value = value.into();
             match key.as_str() {
-                "YODA_IMAGE_BASE_PATH" => settings.image_base_path = PathBuf::from(value),
-                "YODA_LABEL_BASE_PATH" => settings.label_base_path = PathBuf::from(value),
+                "YODA_IMAGE_BASE_PATH" => {
+                    settings.image_base_path = PathBuf::from(value)
+                }
+                "YODA_LABEL_BASE_PATH" => {
+                    settings.label_base_path = PathBuf::from(value)
+                }
                 "YODA_CLASS_INFO" | "YODA_CLASS_INFO_YAML" => {
                     settings.class_info = Some(PathBuf::from(value));
                 }
@@ -83,6 +94,9 @@ impl YoDaSettings {
                     settings.color_map = Some(PathBuf::from(value));
                 }
                 "YODA_HOST" => settings.host = Some(value),
+                "YODA_REVIEW_CSV" if !value.is_empty() => {
+                    settings.review_csv = Some(PathBuf::from(value));
+                }
                 "YODA_PORT" => {
                     settings.port = value
                         .parse::<u16>()
@@ -114,9 +128,73 @@ impl YoDaSettings {
         if let Some(port) = overrides.port {
             self.port = port;
         }
+        if let Some(path) = overrides.review_csv {
+            self.review_csv = Some(path);
+        }
 
         self
     }
+}
+
+/// Options section of the `--help` output (printed after a `Usage:` line
+/// naming the running binary).
+pub const CLI_USAGE: &str = "\
+Options:
+  --review-csv <PATH>  Only show the images listed in this CSV file.
+                       Columns: image_path, label_path (optional), issue (optional).
+                       Paths are relative to YODA_IMAGE_BASE_PATH / YODA_LABEL_BASE_PATH.
+                       Can also be set with the YODA_REVIEW_CSV environment variable.
+  -h, --help           Print this help.
+
+Dataset roots, host and port are configured through YODA_* environment variables.";
+
+/// Result of parsing the server's command-line arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Run(YoDaSettingsOverrides),
+    Help,
+}
+
+/// Parse command-line arguments (excluding the program name).
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, ConfigError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut overrides = YoDaSettingsOverrides::default();
+    let mut args = args.into_iter().map(Into::into);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--review-csv" => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(|| ConfigError::InvalidArgument {
+                        message: String::from("--review-csv requires a file path"),
+                    })?;
+                overrides.review_csv = Some(PathBuf::from(value));
+            }
+            _ => match arg.strip_prefix("--review-csv=") {
+                Some(value) if !value.is_empty() => {
+                    overrides.review_csv = Some(PathBuf::from(value));
+                }
+                Some(_) => {
+                    return Err(ConfigError::InvalidArgument {
+                        message: String::from("--review-csv requires a file path"),
+                    });
+                }
+                None => {
+                    return Err(ConfigError::InvalidArgument {
+                        message: format!("unexpected argument {arg:?}"),
+                    });
+                }
+            },
+        }
+    }
+
+    Ok(CliCommand::Run(overrides))
 }
 
 impl YoDaConfig {
@@ -124,22 +202,18 @@ impl YoDaConfig {
         Self::load_with_overrides(YoDaSettingsOverrides::default())
     }
 
-    pub fn load_with_overrides(overrides: YoDaSettingsOverrides) -> Result<Self, ConfigError> {
+    pub fn load_with_overrides(
+        overrides: YoDaSettingsOverrides,
+    ) -> Result<Self, ConfigError> {
         let settings = YoDaSettings::from_env()?.with_overrides(overrides);
-        let (color_map_tuples, color_map_strings) = load_color_map(settings.color_map.as_deref())?;
+        let (color_map_tuples, color_map_strings) =
+            load_color_map(settings.color_map.as_deref())?;
 
-        Ok(Self {
-            settings,
-            color_map_tuples,
-            color_map_strings,
-        })
+        Ok(Self { settings, color_map_tuples, color_map_strings })
     }
 
     pub fn get_color_tuple(&self, class_id: u32) -> (u8, u8, u8) {
-        self.color_map_tuples
-            .get(&class_id)
-            .copied()
-            .unwrap_or((255, 255, 255))
+        self.color_map_tuples.get(&class_id).copied().unwrap_or((255, 255, 255))
     }
 
     pub fn get_color_string(&self, class_id: u32) -> String {
@@ -171,9 +245,10 @@ pub fn load_class_map(class_info_yaml: Option<&Path>) -> HashMap<u32, String> {
     parse_class_names(names)
 }
 
-pub fn load_color_map(
-    color_map_yaml: Option<&Path>,
-) -> Result<(HashMap<u32, (u8, u8, u8)>, HashMap<u32, String>), ConfigError> {
+/// Class colors as RGB tuples and as CSS `rgb(r,g,b)` strings, keyed by class ID.
+pub type ColorMaps = (HashMap<u32, (u8, u8, u8)>, HashMap<u32, String>);
+
+pub fn load_color_map(color_map_yaml: Option<&Path>) -> Result<ColorMaps, ConfigError> {
     let mut tuples = HashMap::new();
     let mut strings = HashMap::new();
     for class_id in 0..100 {
@@ -219,7 +294,9 @@ fn parse_class_names(names: &Value) -> HashMap<u32, String> {
         Value::Sequence(sequence) => sequence
             .iter()
             .enumerate()
-            .filter_map(|(index, value)| value.as_str().map(|name| (index as u32, name.to_string())))
+            .filter_map(|(index, value)| {
+                value.as_str().map(|name| (index as u32, name.to_string()))
+            })
             .collect(),
         _ => HashMap::new(),
     }
@@ -264,11 +341,15 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{load_class_map, YoDaConfig, YoDaSettings, YoDaSettingsOverrides};
+    use super::{
+        CliCommand, ConfigError, YoDaConfig, YoDaSettings, YoDaSettingsOverrides,
+        load_class_map, parse_cli_args,
+    };
 
     #[test]
     fn defaults() {
-        let settings = YoDaSettings::from_env_iter(Vec::<(String, String)>::new()).expect("load settings");
+        let settings = YoDaSettings::from_env_iter(Vec::<(String, String)>::new())
+            .expect("load settings");
         assert_eq!(settings.image_base_path, PathBuf::from("example_data/images"));
         assert_eq!(settings.label_base_path, PathBuf::from("example_data/labels"));
         assert_eq!(settings.port, 8080);
@@ -277,8 +358,68 @@ mod tests {
 
     #[test]
     fn env_prefix() {
-        let settings = YoDaSettings::from_env_iter(vec![("YODA_PORT", "9999")]).expect("load settings");
+        let settings = YoDaSettings::from_env_iter(vec![("YODA_PORT", "9999")])
+            .expect("load settings");
         assert_eq!(settings.port, 9999);
+    }
+
+    #[test]
+    fn review_csv_from_env() {
+        let settings =
+            YoDaSettings::from_env_iter(vec![("YODA_REVIEW_CSV", "issues.csv")])
+                .expect("load settings");
+        assert_eq!(settings.review_csv, Some(PathBuf::from("issues.csv")));
+
+        let settings = YoDaSettings::from_env_iter(vec![("YODA_REVIEW_CSV", "")])
+            .expect("load settings");
+        assert_eq!(settings.review_csv, None, "empty value means no review list");
+    }
+
+    #[test]
+    fn cli_parses_review_csv_forms() {
+        for args in [vec!["--review-csv", "a.csv"], vec!["--review-csv=a.csv"]] {
+            let CliCommand::Run(overrides) = parse_cli_args(args).expect("parse args")
+            else {
+                panic!("expected run command");
+            };
+            assert_eq!(overrides.review_csv, Some(PathBuf::from("a.csv")));
+        }
+
+        let CliCommand::Run(overrides) =
+            parse_cli_args(Vec::<String>::new()).expect("parse")
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(overrides, YoDaSettingsOverrides::default());
+    }
+
+    #[test]
+    fn cli_help_and_errors() {
+        assert_eq!(parse_cli_args(["--help"]).expect("parse"), CliCommand::Help);
+        assert_eq!(parse_cli_args(["-h"]).expect("parse"), CliCommand::Help);
+        for args in [
+            vec!["--review-csv"],
+            vec!["--review-csv="],
+            vec!["--review-csv", "--help"],
+            vec!["--bogus"],
+        ] {
+            assert!(
+                matches!(
+                    parse_cli_args(args.clone()),
+                    Err(ConfigError::InvalidArgument { .. })
+                ),
+                "{args:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_apply_review_csv() {
+        let settings = YoDaSettings::default().with_overrides(YoDaSettingsOverrides {
+            review_csv: Some(PathBuf::from("x.csv")),
+            ..YoDaSettingsOverrides::default()
+        });
+        assert_eq!(settings.review_csv, Some(PathBuf::from("x.csv")));
     }
 
     #[test]
@@ -336,11 +477,8 @@ mod tests {
     fn load_valid_yaml() {
         let temp = TempDir::new().expect("create temp dir");
         let yaml = temp.path().join("classes.yaml");
-        fs::write(
-            &yaml,
-            "names:\n  0: back_bumper\n  1: front_bumper\n  2: wheel\n",
-        )
-        .expect("write classes");
+        fs::write(&yaml, "names:\n  0: back_bumper\n  1: front_bumper\n  2: wheel\n")
+            .expect("write classes");
         let class_map = load_class_map(Some(&yaml));
         assert_eq!(class_map[&0], "back_bumper");
         assert_eq!(class_map[&1], "front_bumper");

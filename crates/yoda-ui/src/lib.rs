@@ -325,6 +325,11 @@ button, select { font: inherit; }
 .filter-active-badge { color: var(--accent); border-color: rgba(127, 159, 75, 0.42); }
 .draw-hint { color: var(--muted); font-size: 12px; padding: 4px 8px; border-radius: 8px; background: rgba(233,223,200,0.04); border: 1px dashed var(--line); }
 .draw-vertex-count { color: var(--good); font-size: 12px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
+.review-badge { margin: 0 10px 8px; padding: 6px 10px; border-radius: 10px; font-size: 12px; color: var(--warn); background: rgba(207,156,90,0.10); border: 1px solid rgba(207,156,90,0.3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+.message.review { background: rgba(207,156,90,0.12); border: 1px solid rgba(207,156,90,0.34); color: #f0d3a8; max-height: 30vh; overflow: auto; flex: none; }
+.review-title { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--warn); margin-bottom: 4px; }
+.message.review ul { margin: 0; padding-left: 18px; }
+.message.review li { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
 "#;
 
 /// Radius in image-pixel space of the "click here to close" zone on the first draw vertex.
@@ -354,6 +359,28 @@ struct ClassIndexResponse {
     entries: HashMap<String, Vec<u32>>,
     #[allow(dead_code)]
     all_class_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewResponse {
+    enabled: bool,
+    source: Option<String>,
+    entries: Vec<ReviewEntryResponse>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewEntryResponse {
+    image_path: String,
+    issues: Vec<String>,
+}
+
+/// Active review list (server started with a review CSV).
+#[derive(Debug, Clone, PartialEq)]
+struct ReviewInfo {
+    source: String,
+    image_count: usize,
+    /// Dataset-relative image path → issue descriptions.
+    issues: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -444,62 +471,61 @@ fn compute_visible_rows(
     result
 }
 
-/// Collect rows for the filtered tree view.
-///
-/// When a class filter is active, only folders that contain matching images
-/// (directly or transitively) are shown. Empty folders are hidden. Expand/collapse
-/// state is respected: children are only rendered for expanded folders.
-fn collect_filtered_rows(
-    parent_id: Option<u32>,
-    depth: usize,
-    nodes: &[FlatNode],
-    children_map: &HashMap<Option<u32>, Vec<u32>>,
-    matching_images: &std::collections::HashSet<u32>,
-    matching_folders: &std::collections::HashSet<u32>,
-    expanded_dirs: &std::collections::BTreeSet<u32>,
-    result: &mut Vec<VisibleRow>,
-) {
-    let Some(children_ids) = children_map.get(&parent_id) else { return };
-    for &child_id in children_ids {
-        let Some(node) = nodes.get(child_id as usize) else { continue };
-        match node.kind {
-            NodeKind::Image => {
-                if matching_images.contains(&child_id) {
-                    result.push(VisibleRow {
-                        id: child_id,
-                        name: node.name.clone(),
-                        kind: NodeKind::Image,
-                        path: node.path.clone(),
-                        depth,
-                        has_children: false,
-                        is_expanded: false,
-                    });
+/// Read-only inputs shared by every level of the filtered tree walk.
+struct FilteredTree<'a> {
+    nodes: &'a [FlatNode],
+    children_map: &'a HashMap<Option<u32>, Vec<u32>>,
+    matching_images: &'a std::collections::HashSet<u32>,
+    matching_folders: &'a std::collections::HashSet<u32>,
+    expanded_dirs: &'a std::collections::BTreeSet<u32>,
+}
+
+impl FilteredTree<'_> {
+    /// Collect rows for the filtered tree view.
+    ///
+    /// When a class filter is active, only folders that contain matching images
+    /// (directly or transitively) are shown. Empty folders are hidden. Expand/collapse
+    /// state is respected: children are only rendered for expanded folders.
+    fn collect_rows(
+        &self,
+        parent_id: Option<u32>,
+        depth: usize,
+        result: &mut Vec<VisibleRow>,
+    ) {
+        let Some(children_ids) = self.children_map.get(&parent_id) else { return };
+        for &child_id in children_ids {
+            let Some(node) = self.nodes.get(child_id as usize) else { continue };
+            match node.kind {
+                NodeKind::Image => {
+                    if self.matching_images.contains(&child_id) {
+                        result.push(VisibleRow {
+                            id: child_id,
+                            name: node.name.clone(),
+                            kind: NodeKind::Image,
+                            path: node.path.clone(),
+                            depth,
+                            has_children: false,
+                            is_expanded: false,
+                        });
+                    }
                 }
-            }
-            NodeKind::Folder => {
-                if matching_folders.contains(&child_id) {
-                    let has_children = children_map.contains_key(&Some(child_id));
-                    let is_expanded = expanded_dirs.contains(&child_id);
-                    result.push(VisibleRow {
-                        id: child_id,
-                        name: node.name.clone(),
-                        kind: NodeKind::Folder,
-                        path: node.path.clone(),
-                        depth,
-                        has_children,
-                        is_expanded,
-                    });
-                    if is_expanded {
-                        collect_filtered_rows(
-                            Some(child_id),
-                            depth + 1,
-                            nodes,
-                            children_map,
-                            matching_images,
-                            matching_folders,
-                            expanded_dirs,
-                            result,
-                        );
+                NodeKind::Folder => {
+                    if self.matching_folders.contains(&child_id) {
+                        let has_children =
+                            self.children_map.contains_key(&Some(child_id));
+                        let is_expanded = self.expanded_dirs.contains(&child_id);
+                        result.push(VisibleRow {
+                            id: child_id,
+                            name: node.name.clone(),
+                            kind: NodeKind::Folder,
+                            path: node.path.clone(),
+                            depth,
+                            has_children,
+                            is_expanded,
+                        });
+                        if is_expanded {
+                            self.collect_rows(Some(child_id), depth + 1, result);
+                        }
                     }
                 }
             }
@@ -544,31 +570,25 @@ fn compute_filtered_rows(
     let mut matching_folder_ids: HashSet<u32> = HashSet::new();
     for &image_id in &matching_image_ids {
         let mut current = image_id;
-        loop {
-            let Some(node) = nodes.get(current as usize) else { break };
-            match node.parent_id {
-                Some(parent_id) => {
-                    if !matching_folder_ids.insert(parent_id) {
-                        break; // already processed this ancestor chain
-                    }
-                    current = parent_id;
-                }
-                None => break,
+        while let Some(parent_id) =
+            nodes.get(current as usize).and_then(|node| node.parent_id)
+        {
+            if !matching_folder_ids.insert(parent_id) {
+                break; // already processed this ancestor chain
             }
+            current = parent_id;
         }
     }
 
     let mut result = Vec::new();
-    collect_filtered_rows(
-        None,
-        0,
+    FilteredTree {
         nodes,
         children_map,
-        &matching_image_ids,
-        &matching_folder_ids,
+        matching_images: &matching_image_ids,
+        matching_folders: &matching_folder_ids,
         expanded_dirs,
-        &mut result,
-    );
+    }
+    .collect_rows(None, 0, &mut result);
     result
 }
 
@@ -589,19 +609,35 @@ pub fn App(api_base: Option<String>) -> Element {
     let mut selected_image_path = use_signal(|| None::<String>);
     let tree_loading = use_signal(|| true);
     let image_loading = use_signal(|| false);
+    let review = use_signal(|| None::<ReviewInfo>);
 
     {
-        let api_base = api_base;
         let mut flat_nodes = flat_nodes;
         let mut tree_loading = tree_loading;
         let mut color_map = color_map;
-        let app_state = app_state;
+        let mut review = review;
         use_effect(move || {
             let api_base_value = api_base();
             spawn(async move {
                 tree_loading.set(true);
                 match fetch_flat_index(&api_base_value).await {
                     Ok(nodes) => flat_nodes.set(nodes),
+                    Err(error) => set_status_error(app_state, error),
+                }
+
+                match fetch_review(&api_base_value).await {
+                    Ok(Some(info)) => {
+                        // A review list is small and targeted: show it fully expanded.
+                        let folder_ids = flat_nodes
+                            .read()
+                            .iter()
+                            .filter(|node| node.kind == NodeKind::Folder)
+                            .map(|node| node.id)
+                            .collect();
+                        expanded_dirs.set(folder_ids);
+                        review.set(Some(info));
+                    }
+                    Ok(None) => review.set(None),
                     Err(error) => set_status_error(app_state, error),
                 }
 
@@ -638,8 +674,6 @@ pub fn App(api_base: Option<String>) -> Element {
     }
 
     {
-        let api_base = api_base;
-        let app_state = app_state;
         let selected_image_path = selected_image_path;
         let mut image_loading = image_loading;
         use_effect(move || {
@@ -741,6 +775,12 @@ pub fn App(api_base: Option<String>) -> Element {
         .map(|dims| format!("{} x {}", dims.width, dims.height))
         .unwrap_or_else(|| String::from("-"));
     let mode_text = if state_value.is_locked() { "Viewer" } else { "Edit" };
+    let review_value = review();
+    let current_issues = review_value
+        .as_ref()
+        .zip(selected_image_path_value.as_ref())
+        .and_then(|(review, path)| review.issues.get(path).cloned())
+        .filter(|issues| !issues.is_empty());
 
     rsx! {
         document::Style { "{APP_CSS}" }
@@ -750,6 +790,14 @@ pub fn App(api_base: Option<String>) -> Element {
             aside { class: "panel",
                 div { class: "panel-inner",
                     div { class: "section-title", "Dataset" }
+                    if let Some(review) = review_value.as_ref() {
+                        div {
+                            class: "review-badge",
+                            title: "Only images listed in {review.source} are shown",
+                            "Review list: {review.source} ({review.image_count} "
+                            if review.image_count == 1 { "image)" } else { "images)" }
+                        }
+                    }
                     ClassFilterBar {
                         class_map: state_value.class_map.clone(),
                         color_map: color_map(),
@@ -776,6 +824,10 @@ pub fn App(api_base: Option<String>) -> Element {
                         for row in visible_rows().into_iter() {
                             FlatNodeView {
                                 key: "{row.id}",
+                                title: review_value
+                                    .as_ref()
+                                    .and_then(|review| review.issues.get(&row.path))
+                                    .map(|issues| issues.join("\n")),
                                 row,
                                 selected_image_path: selected_image_path_value.clone(),
                                 ontoggle: move |node_id: u32| {
@@ -927,6 +979,18 @@ pub fn App(api_base: Option<String>) -> Element {
                 if let Some(status_text) = state_value.status.status_text.clone() {
                     div { class: "message info", "{status_text}" }
                 }
+                if let Some(issues) = current_issues {
+                    div { class: "message review",
+                        div { class: "review-title",
+                            if issues.len() == 1 { "Issue" } else { "Issues ({issues.len()})" }
+                        }
+                        ul {
+                            for (position, issue) in issues.into_iter().enumerate() {
+                                li { key: "{position}", "{issue}" }
+                            }
+                        }
+                    }
+                }
 
                 div { class: "viewport-wrap",
                     div {
@@ -969,7 +1033,11 @@ pub fn App(api_base: Option<String>) -> Element {
                         } else {
                             div { class: "empty-state",
                                 h2 { "Viewer Shell Ready" }
-                                p { "Expand the dataset tree on the left and select an image to load labels, metadata, and overlays from the Rust backend." }
+                                if review_value.is_some() {
+                                    p { "Select an image from the review list on the left to see its labels and the issues reported for it." }
+                                } else {
+                                    p { "Expand the dataset tree on the left and select an image to load labels, metadata, and overlays from the Rust backend." }
+                                }
                             }
                         }
                     }
@@ -1162,6 +1230,8 @@ fn ClassFilterBar(
 #[component]
 fn FlatNodeView(
     row: VisibleRow,
+    /// Tooltip (issue descriptions in review mode).
+    title: Option<String>,
     selected_image_path: Option<String>,
     ontoggle: EventHandler<u32>,
     onselect: EventHandler<String>,
@@ -1194,6 +1264,7 @@ fn FlatNodeView(
             style: "--indent: {indent_px}px;",
             button {
                 class: row_class,
+                title,
                 onclick: move |_| {
                     if is_folder {
                         ontoggle.call(node_id);
@@ -1637,6 +1708,23 @@ async fn fetch_color_map(api_base: &str) -> Result<HashMap<u32, (u8, u8, u8)>, S
         .collect())
 }
 
+/// Returns `None` when the server is not running with a review CSV.
+async fn fetch_review(api_base: &str) -> Result<Option<ReviewInfo>, String> {
+    let response = fetch_json::<ReviewResponse>(api_base, "/api/review").await?;
+    if !response.enabled {
+        return Ok(None);
+    }
+    Ok(Some(ReviewInfo {
+        source: response.source.unwrap_or_else(|| String::from("review CSV")),
+        image_count: response.entries.len(),
+        issues: response
+            .entries
+            .into_iter()
+            .map(|entry| (entry.image_path, entry.issues))
+            .collect(),
+    }))
+}
+
 async fn fetch_class_index(
     api_base: &str,
 ) -> Result<HashMap<String, Vec<u32>>, String> {
@@ -1722,5 +1810,87 @@ fn TreeNodeIcon(icon: NodeIcon) -> Element {
                 circle { cx: "18", cy: "12", r: "1.3" }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
+    use yoda_data::{FilterMode, FlatNode, NodeKind};
+
+    use super::{build_children_map, compute_filtered_rows};
+
+    fn node(id: u32, parent_id: Option<u32>, path: &str, kind: NodeKind) -> FlatNode {
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        FlatNode { id, parent_id, name, kind, path: path.to_owned() }
+    }
+
+    /// a/ (x: class 1, sub/ (y: class 2)), b/ (z: class 2)
+    fn sample() -> (Vec<FlatNode>, HashMap<String, Vec<u32>>) {
+        let nodes = vec![
+            node(0, None, "a", NodeKind::Folder),
+            node(1, Some(0), "a/sub", NodeKind::Folder),
+            node(2, Some(1), "a/sub/y.jpg", NodeKind::Image),
+            node(3, Some(0), "a/x.jpg", NodeKind::Image),
+            node(4, None, "b", NodeKind::Folder),
+            node(5, Some(4), "b/z.jpg", NodeKind::Image),
+        ];
+        let class_index = HashMap::from([
+            (String::from("a/x.jpg"), vec![1]),
+            (String::from("a/sub/y.jpg"), vec![2]),
+            (String::from("b/z.jpg"), vec![2]),
+        ]);
+        (nodes, class_index)
+    }
+
+    fn rows(
+        filter: &[u32],
+        mode: FilterMode,
+        expanded: &[u32],
+    ) -> Vec<(String, usize)> {
+        let (nodes, class_index) = sample();
+        let children = build_children_map(&nodes);
+        compute_filtered_rows(
+            &nodes,
+            &children,
+            &class_index,
+            &filter.iter().copied().collect(),
+            mode,
+            &expanded.iter().copied().collect::<BTreeSet<_>>(),
+        )
+        .into_iter()
+        .map(|row| (row.path, row.depth))
+        .collect()
+    }
+
+    fn expect(rows: &[(&str, usize)]) -> Vec<(String, usize)> {
+        rows.iter().map(|&(path, depth)| (path.to_owned(), depth)).collect()
+    }
+
+    #[test]
+    fn filtered_tree_hides_folders_without_matches_and_respects_expansion() {
+        assert_eq!(
+            rows(&[1], FilterMode::Any, &[0, 1, 4]),
+            expect(&[("a", 0), ("a/x.jpg", 1)])
+        );
+        assert_eq!(
+            rows(&[2], FilterMode::Any, &[0, 1, 4]),
+            expect(&[
+                ("a", 0),
+                ("a/sub", 1),
+                ("a/sub/y.jpg", 2),
+                ("b", 0),
+                ("b/z.jpg", 1)
+            ])
+        );
+        // Collapsed folders are listed, their contents are not.
+        assert_eq!(rows(&[2], FilterMode::Any, &[]), expect(&[("a", 0), ("b", 0)]));
+    }
+
+    #[test]
+    fn filtered_tree_any_vs_all() {
+        assert_eq!(rows(&[1, 2], FilterMode::Any, &[0, 1, 4]).len(), 6);
+        assert!(rows(&[1, 2], FilterMode::All, &[0, 1, 4]).is_empty());
     }
 }
