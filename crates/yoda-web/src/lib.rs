@@ -1,8 +1,10 @@
 #![cfg(feature = "server")]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Query};
@@ -20,9 +22,10 @@ use yoda_config::{
 };
 use yoda_core::{LabelObject, RenderOptions, render_labels_to_svg};
 use yoda_data::{
-    ClassIndex, DatasetRepository, DatasetStats, FlatIndex, FlatNode,
-    LocalDatasetRepository, NodeKind, RefreshStats, ReviewList, TreeNode,
-    extract_class_ids, map_image_to_label_path, scan_dataset_tree,
+    ClassIndex, DatasetRepository, DatasetStats, FlatIndex, FlatNode, LabelEdit,
+    LocalDatasetRepository, NodeKind, RefreshStats, RepositoryError, ReviewList,
+    SidecarSummary, Stamp, TreeNode, extract_class_ids, map_image_to_label_path,
+    record_edit, record_review, review_status, scan_dataset_tree, sidecar_summary,
 };
 use yoda_ui::{PAN_ZOOM_SCRIPT, RootApp};
 
@@ -123,6 +126,10 @@ pub struct BackendState {
     repository: LocalDatasetRepository,
     image_root: PathBuf,
     view: RwLock<DatasetView>,
+    /// `YODA_SIDECARS`: read and write `<label>.meta.json` sidecars.
+    sidecars: bool,
+    /// `YODA_REVIEWER`, recorded in the sidecar changelog.
+    reviewer: Option<String>,
 }
 
 /// What the UI currently browses: the full dataset or a review list. A review
@@ -141,6 +148,8 @@ struct DatasetView {
 struct IndexedTree {
     flat_index: Arc<FlatIndex>,
     class_index: ClassIndex,
+    /// Dataset-relative image path → sidecar `review.status` (sidecars only).
+    statuses: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -151,26 +160,75 @@ struct ActiveReview {
 }
 
 impl IndexedTree {
-    fn full_dataset(image_root: &Path, label_root: &Path) -> Self {
+    fn full_dataset(image_root: &Path, label_root: &Path, sidecars: bool) -> Self {
         let flat_index = scan_dataset_tree(image_root);
         let class_index =
             ClassIndex::load_or_build(image_root, label_root, &flat_index);
+        let statuses =
+            full_dataset_statuses(&flat_index, image_root, label_root, sidecars);
         tracing::info!(
             node_count = flat_index.nodes.len(),
             image_count = flat_index.image_count,
             class_index_entries = class_index.entries.len(),
+            review_statuses = statuses.len(),
             "dataset tree ready"
         );
-        Self { flat_index: Arc::new(flat_index), class_index }
+        Self { flat_index: Arc::new(flat_index), class_index, statuses }
     }
+}
+
+/// `review.status` of every image with a sidecar; empty with sidecars off.
+fn load_statuses(
+    sidecars: bool,
+    labels: impl Iterator<Item = (String, PathBuf)>,
+) -> HashMap<String, String> {
+    if !sidecars {
+        return HashMap::new();
+    }
+    // shortcut: reads one sidecar per image, sequentially; parallelize like the
+    // class index if startup gets slow on large datasets.
+    labels.filter_map(|(image, label)| Some((image, review_status(&label)?))).collect()
+}
+
+fn full_dataset_statuses(
+    flat_index: &FlatIndex,
+    image_root: &Path,
+    label_root: &Path,
+    sidecars: bool,
+) -> HashMap<String, String> {
+    load_statuses(
+        sidecars,
+        flat_index.nodes.iter().filter(|node| node.kind == NodeKind::Image).filter_map(
+            |node| {
+                let image = image_root.join(&node.path);
+                let label =
+                    map_image_to_label_path(&image, image_root, label_root).ok()?;
+                Some((node.path.clone(), label))
+            },
+        ),
+    )
+}
+
+fn review_list_statuses(list: &ReviewList, sidecars: bool) -> HashMap<String, String> {
+    load_statuses(
+        sidecars,
+        list.entries
+            .iter()
+            .map(|entry| (entry.image_path.clone(), entry.label_abs.clone())),
+    )
 }
 
 impl ActiveReview {
     /// Build the review list's tree and class index (reads its label files).
-    fn build(list: ReviewList, base: &LocalDatasetRepository) -> (IndexedTree, Self) {
+    fn build(
+        list: ReviewList,
+        base: &LocalDatasetRepository,
+        sidecars: bool,
+    ) -> (IndexedTree, Self) {
         let tree = IndexedTree {
             flat_index: Arc::new(list.flat_index()),
             class_index: list.class_index(),
+            statuses: review_list_statuses(&list, sidecars),
         };
         let repository = base.clone().with_label_overrides(list.label_overrides());
         (tree, Self { list: Arc::new(list), repository })
@@ -185,26 +243,20 @@ impl DatasetView {
         self.review.as_ref().map_or(base, |review| &review.repository)
     }
 
-    /// Record the classes of a freshly saved label file in the class indexes.
-    ///
-    /// `mirrored` tells whether the full dataset reads the same label file,
-    /// i.e. the review CSV did not point this image somewhere else. The
-    /// SQLite cache is keyed by label mtime/size, so a full dataset that is
-    /// not loaded right now picks the change up when it is built.
-    fn record_saved_classes(
+    /// The loaded trees that show an image's label file: the active one, and
+    /// the parked full dataset if `mirrored`, i.e. the review CSV did not point
+    /// the label somewhere else. A full dataset that is not loaded right now
+    /// reads the change from disk when it is built (the SQLite class cache is
+    /// keyed by label mtime/size).
+    fn trees_with_label(
         &mut self,
-        image_rel: &str,
-        label_path: &Path,
-        class_ids: Vec<u32>,
         mirrored: bool,
-    ) {
-        if self.review.is_some()
-            && mirrored
-            && let Some(full) = self.parked_full.as_mut()
-        {
-            full.class_index.update_entry(image_rel, label_path, class_ids.clone());
-        }
-        self.active.class_index.update_entry(image_rel, label_path, class_ids);
+    ) -> impl Iterator<Item = &mut IndexedTree> {
+        let parked = match self.review {
+            Some(_) if mirrored => self.parked_full.as_mut(),
+            _ => None,
+        };
+        std::iter::once(&mut self.active).chain(parked)
     }
 }
 
@@ -217,6 +269,7 @@ impl BackendState {
         }
         let label_root = settings.label_base_path.clone();
         let review_csv = settings.review_csv.clone();
+        let (sidecars, reviewer) = (settings.sidecars, settings.reviewer.clone());
         let repository = LocalDatasetRepository::new(settings);
 
         let view = match review_csv {
@@ -224,17 +277,44 @@ impl BackendState {
                 let list = ReviewList::load(&csv_path, &image_root, &label_root)
                     .map_err(|error| ApiError::bad_request(error.to_string()))?;
                 log_review_list(&list);
-                let (active, review) = ActiveReview::build(list, &repository);
+                let (active, review) = ActiveReview::build(list, &repository, sidecars);
                 DatasetView { active, review: Some(review), parked_full: None }
             }
             None => DatasetView {
-                active: IndexedTree::full_dataset(&image_root, &label_root),
+                active: IndexedTree::full_dataset(&image_root, &label_root, sidecars),
                 review: None,
                 parked_full: None,
             },
         };
 
-        Ok(Self { repository, image_root, view: RwLock::new(view) })
+        Ok(Self { repository, image_root, view: RwLock::new(view), sidecars, reviewer })
+    }
+
+    fn stamp(&self) -> Stamp<'_> {
+        Stamp { now: unix_now(), reviewer: self.reviewer.as_deref() }
+    }
+
+    /// The labels of an image as the UI receives them, with its sidecar.
+    fn labels_response(
+        &self,
+        loaded: yoda_app::LoadedImage,
+        image_rel: String,
+        sidecar_error: Option<String>,
+    ) -> LabelsResponse {
+        let sidecar = self.sidecars.then(|| SidecarSummary {
+            warning: sidecar_error,
+            ..sidecar_summary(&loaded.label_path)
+        });
+        LabelsResponse {
+            image_path: loaded.image_path.to_string_lossy().into_owned(),
+            label_path: loaded.label_path.to_string_lossy().into_owned(),
+            width: loaded.image_dimensions.width,
+            height: loaded.image_dimensions.height,
+            labels: loaded.labels,
+            image_rel,
+            visit_started: unix_now(),
+            sidecar,
+        }
     }
 
     fn read_view(&self) -> RwLockReadGuard<'_, DatasetView> {
@@ -254,6 +334,7 @@ impl BackendState {
             // A review list's tree is fixed by its CSV: re-read its label files
             // and rescan the full dataset when the list is cleared.
             view.active.class_index = review.list.class_index();
+            view.active.statuses = review_list_statuses(&review.list, self.sidecars);
             view.parked_full = None;
             let total = view.active.class_index.entries.len();
             return RefreshStats { total, rescanned: total, removed: 0 };
@@ -262,6 +343,12 @@ impl BackendState {
             &self.image_root,
             self.repository.label_root(),
             &flat,
+        );
+        view.active.statuses = full_dataset_statuses(
+            &flat,
+            &self.image_root,
+            self.repository.label_root(),
+            self.sidecars,
         );
         view.active.flat_index = flat;
         stats
@@ -281,7 +368,7 @@ impl BackendState {
     /// Show only the images of `list`, replacing any previous review list.
     fn activate_review(&self, list: ReviewList) -> Arc<ReviewList> {
         log_review_list(&list);
-        let (tree, review) = ActiveReview::build(list, &self.repository);
+        let (tree, review) = ActiveReview::build(list, &self.repository, self.sidecars);
         let list = Arc::clone(&review.list);
 
         let mut view = self.write_view();
@@ -310,8 +397,11 @@ impl BackendState {
 
         // Started with a review CSV: scan the full dataset once, without
         // blocking other requests while it runs.
-        let full =
-            IndexedTree::full_dataset(&self.image_root, self.repository.label_root());
+        let full = IndexedTree::full_dataset(
+            &self.image_root,
+            self.repository.label_root(),
+            self.sidecars,
+        );
         let mut view = self.write_view();
         if view.review.take().is_some() {
             view.active = full;
@@ -355,6 +445,12 @@ struct FallbackViewerState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveLabelsRequest {
     pub labels: Vec<LabelObject>,
+    /// What changed, for the sidecar changelog.
+    #[serde(default)]
+    pub edit: Option<LabelEdit>,
+    /// `visit_started` of the label load this edit belongs to.
+    #[serde(default)]
+    pub visit_started: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +478,36 @@ pub struct LabelsResponse {
     pub width: u32,
     pub height: u32,
     pub labels: Vec<LabelObject>,
+    /// Dataset-relative image path (the tree's key).
+    #[serde(default)]
+    pub image_rel: String,
+    /// Server time (unix seconds) the labels were loaded at, i.e. when the
+    /// image visit started. The UI sends it back with its edits.
+    #[serde(default)]
+    pub visit_started: u64,
+    /// The image's sidecar; `None` when sidecars are switched off.
+    #[serde(default)]
+    pub sidecar: Option<SidecarSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewStatusResponse {
+    /// Dataset-relative image path → sidecar `review.status` of the current
+    /// image set; `None` when sidecars are switched off.
+    pub statuses: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkReviewedRequest {
+    /// `visit_started` of the label load; `seconds_spent` counts from it.
+    pub visit_started: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkReviewedResponse {
+    pub image_rel: String,
+    pub status: String,
+    pub seconds_spent: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,13 +617,23 @@ impl From<std::io::Error> for ApiError {
 
 impl From<yoda_app::AppError> for ApiError {
     fn from(error: yoda_app::AppError) -> Self {
-        ApiError::internal(error.to_string())
+        match error {
+            yoda_app::AppError::Repository(error) => error.into(),
+            error => ApiError::internal(error.to_string()),
+        }
     }
 }
 
-impl From<yoda_data::RepositoryError> for ApiError {
-    fn from(error: yoda_data::RepositoryError) -> Self {
-        ApiError::internal(error.to_string())
+impl From<RepositoryError> for ApiError {
+    fn from(error: RepositoryError) -> Self {
+        match error {
+            RepositoryError::Label(error) => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_label_file",
+                format!("label file cannot be read, so YoDa will not save it: {error}"),
+            ),
+            error => ApiError::internal(error.to_string()),
+        }
     }
 }
 
@@ -674,6 +810,8 @@ where
                 .layer(DefaultBodyLimit::max(MAX_REVIEW_UPLOAD_BYTES)),
         )
         .route("/index/refresh", post(refresh_index_handler))
+        .route("/review-status", get(review_statuses_handler))
+        .route("/review-status/done", post(mark_reviewed))
         .layer(Extension(state))
 }
 
@@ -890,14 +1028,8 @@ async fn load_labels(
     tracing::info!(image_path = %image_path.display(), "loading image labels");
     let services = state.services();
     let loaded = services.load_image(&image_path)?;
-
-    Ok(Json(LabelsResponse {
-        image_path: loaded.image_path.to_string_lossy().into_owned(),
-        label_path: loaded.label_path.to_string_lossy().into_owned(),
-        width: loaded.image_dimensions.width,
-        height: loaded.image_dimensions.height,
-        labels: loaded.labels,
-    }))
+    let image_rel = dataset_relative_path(&state.image_root, &image_path);
+    Ok(Json(state.labels_response(loaded, image_rel, None)))
 }
 
 async fn save_labels(
@@ -912,30 +1044,88 @@ async fn save_labels(
 
     // Hold the lock for the whole save so the review list cannot be swapped
     // between choosing the label file and updating the class index.
-    let services = {
+    let (services, sidecar_error) = {
         let mut view = state.write_view();
         let repository = view.repository(&state.repository).clone();
         let mirrored = uses_mirrored_label(&repository, &state.image_root, &image_path);
         let label_path = repository.label_path_for_image(&image_path)?;
+        let label_existed = label_path.exists();
         let services = RepositoryBackedAppServices::new(repository);
         services.persist_labels(&image_path, &payload.labels)?;
-        view.record_saved_classes(
-            &image_rel,
-            &label_path,
-            extract_class_ids(&payload.labels),
-            mirrored,
-        );
-        services
+        // The label is saved first; a sidecar that fails only produces a warning.
+        let sidecar = match (state.sidecars, payload.edit, payload.visit_started) {
+            (true, Some(edit), Some(visit_started)) => Some(record_edit(
+                &label_path,
+                &image_rel,
+                label_existed,
+                visit_started,
+                edit,
+                state.stamp(),
+            )),
+            _ => None,
+        };
+        let class_ids = extract_class_ids(&payload.labels);
+        let status = sidecar.as_ref().and_then(|result| result.as_ref().ok());
+        for tree in view.trees_with_label(mirrored) {
+            tree.class_index.update_entry(&image_rel, &label_path, class_ids.clone());
+            if let Some(status) = status {
+                tree.statuses.insert(image_rel.clone(), status.clone());
+            }
+        }
+        let sidecar_error = sidecar.and_then(Result::err).map(|error| {
+            tracing::warn!(%error, "label saved, sidecar not updated");
+            error.to_string()
+        });
+        (services, sidecar_error)
     };
 
     let loaded = services.load_image(&image_path)?;
-    Ok(Json(LabelsResponse {
-        image_path: loaded.image_path.to_string_lossy().into_owned(),
-        label_path: loaded.label_path.to_string_lossy().into_owned(),
-        width: loaded.image_dimensions.width,
-        height: loaded.image_dimensions.height,
-        labels: loaded.labels,
-    }))
+    Ok(Json(state.labels_response(loaded, image_rel, sidecar_error)))
+}
+
+async fn review_statuses_handler(
+    Extension(state): Extension<Arc<BackendState>>,
+) -> Json<ReviewStatusResponse> {
+    let statuses = state.sidecars.then(|| state.read_view().active.statuses.clone());
+    Json(ReviewStatusResponse { statuses })
+}
+
+/// Mark an image reviewed in its sidecar (`review.status = "done"`).
+async fn mark_reviewed(
+    Extension(state): Extension<Arc<BackendState>>,
+    Query(query): Query<ImagePathQuery>,
+    Json(payload): Json<MarkReviewedRequest>,
+) -> Result<Json<MarkReviewedResponse>, ApiError> {
+    if !state.sidecars {
+        return Err(ApiError::bad_request("sidecars are switched off (YODA_SIDECARS)"));
+    }
+    let image_path = resolve_path(&state.image_root, &query.image_path)?;
+    ensure_file(&image_path)?;
+    let image_rel = dataset_relative_path(&state.image_root, &image_path);
+
+    let mut view = state.write_view();
+    let repository = view.repository(&state.repository).clone();
+    let mirrored = uses_mirrored_label(&repository, &state.image_root, &image_path);
+    let label_path = repository.label_path_for_image(&image_path)?;
+    let seconds_spent =
+        record_review(&label_path, &image_rel, payload.visit_started, state.stamp())
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "sidecar_error",
+                    error.to_string(),
+                )
+            })?;
+    let status = String::from("done");
+    for tree in view.trees_with_label(mirrored) {
+        tree.statuses.insert(image_rel.clone(), status.clone());
+    }
+    tracing::info!(image = %image_rel, seconds_spent, "image marked reviewed");
+    Ok(Json(MarkReviewedResponse { image_rel, status, seconds_spent }))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 async fn class_map(
@@ -1706,6 +1896,8 @@ mod tests {
             host: Some(String::from("127.0.0.1")),
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         }
     }
 
@@ -1882,6 +2074,8 @@ mod tests {
                 pixel_bbox: yoda_core::PixelBBox::new(192.0, 96.0, 256.0, 288.0),
                 visible: true,
             }],
+            edit: None,
+            visit_started: None,
         })
         .expect("serialize body");
 
@@ -2084,6 +2278,8 @@ mod tests {
                         pixel_bbox: yoda_core::PixelBBox::new(0.0, 0.0, 1.0, 1.0),
                         visible: true,
                     }],
+                    edit: None,
+                    visit_started: None,
                 })
                 .expect("serialize");
                 let response = app
@@ -2121,6 +2317,193 @@ mod tests {
         let cache = read_cache();
         assert_eq!(cache.entries.len(), 3);
         assert_eq!(cache.entries["train/test2.png"], vec![1]);
+    }
+
+    async fn send_json(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// A save request with one bbox label of `class_id`.
+    fn label_body(class_id: u32, edit: &str, visit_started: u64) -> serde_json::Value {
+        serde_json::json!({
+            "labels": [{
+                "index": 0,
+                "class_id": class_id,
+                "label_type": "Bbox",
+                "normalized_coords": [0.5, 0.5, 0.4, 0.6],
+                "pixel_points": [],
+                "pixel_bbox": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0},
+                "visible": true
+            }],
+            "edit": edit,
+            "visit_started": visit_started,
+        })
+    }
+
+    fn read_json(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read"))
+            .expect("json")
+    }
+
+    #[tokio::test]
+    async fn sidecars_off_means_no_sidecar_access() {
+        let temp = sample_dataset();
+        let existing = temp.path().join("labels/train/test1.meta.json");
+        let original = r#"{"review": {"status": "todo"}, "changelog": []}"#;
+        std::fs::write(&existing, original).expect("write sidecar");
+        let app = build_api_router(settings_for(&temp)).expect("build router");
+
+        let loaded: super::LabelsResponse =
+            get_json(&app, "/api/labels?image_path=train/test1.jpg").await;
+        assert!(loaded.sidecar.is_none());
+        let statuses: super::ReviewStatusResponse =
+            get_json(&app, "/api/review-status").await;
+        assert!(statuses.statuses.is_none());
+
+        for uri in ["train/test1.jpg", "train/test2.png"] {
+            let (status, _) = send_json(
+                &app,
+                "PUT",
+                &format!("/api/labels?image_path={uri}"),
+                label_body(4, "class_changed", 1),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/review-status/done?image_path=train/test1.jpg",
+            serde_json::json!({"visit_started": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!temp.path().join("labels/train/test2.meta.json").exists());
+        assert_eq!(std::fs::read_to_string(&existing).expect("read"), original);
+    }
+
+    #[tokio::test]
+    async fn sidecar_records_edits_and_review() {
+        let temp = sample_dataset();
+        std::fs::write(
+            temp.path().join("labels/train/test1.meta.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "review": {"status": "todo", "reviewed_at": null, "seconds_spent": null},
+                "changelog": [],
+                "autolabel": {"instances": [
+                    {"bbox": [0.05, 0.2, 0.3, 0.8], "bucket": "red", "p_correct": 0.4, "reasons": ["x"], "alt_class": null}
+                ]}
+            })
+            .to_string(),
+        )
+        .expect("write sidecar");
+        let settings = YoDaSettings {
+            sidecars: true,
+            reviewer: Some(String::from("anna")),
+            ..settings_for(&temp)
+        };
+        let app = build_api_router(settings).expect("build router");
+
+        let statuses: super::ReviewStatusResponse =
+            get_json(&app, "/api/review-status").await;
+        assert_eq!(
+            statuses.statuses,
+            Some([(String::from("train/test1.jpg"), String::from("todo"))].into())
+        );
+        let loaded: super::LabelsResponse =
+            get_json(&app, "/api/labels?image_path=train/test1.jpg").await;
+        assert_eq!(loaded.image_rel, "train/test1.jpg");
+        assert_eq!(loaded.sidecar.expect("sidecar").hints.len(), 1);
+        let visit = loaded.visit_started;
+
+        // test2 has no sidecar yet: its first save creates one.
+        let (status, body) = send_json(
+            &app,
+            "PUT",
+            "/api/labels?image_path=train/test2.png",
+            label_body(4, "class_changed", visit),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sidecar"]["status"], "todo");
+        let sidecar = temp.path().join("labels/train/test2.meta.json");
+        let created = read_json(&sidecar);
+        assert_eq!(created["source"]["type"], "unknown");
+        assert_eq!(created["changelog"][0]["ops"]["class_changed"], 1);
+        assert_eq!(created["changelog"][0]["user"], "anna");
+
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            "/api/review-status/done?image_path=train/test2.png",
+            serde_json::json!({"visit_started": visit}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["image_rel"], "train/test2.png");
+        let statuses: super::ReviewStatusResponse =
+            get_json(&app, "/api/review-status").await;
+        assert_eq!(statuses.statuses.expect("sidecars on")["train/test2.png"], "done");
+        let reviewed = read_json(&sidecar);
+        assert_eq!(reviewed["review"]["status"], "done");
+        assert_eq!(reviewed["changelog"][1]["action"], "reviewed");
+    }
+
+    #[tokio::test]
+    async fn broken_sidecar_or_label_file_is_never_overwritten() {
+        let temp = sample_dataset();
+        let sidecar = temp.path().join("labels/train/test2.meta.json");
+        std::fs::write(&sidecar, "{broken").expect("write sidecar");
+        let app =
+            build_api_router(YoDaSettings { sidecars: true, ..settings_for(&temp) })
+                .expect("build router");
+
+        // The label is still saved; the UI is told why the sidecar was not.
+        let (status, body) = send_json(
+            &app,
+            "PUT",
+            "/api/labels?image_path=train/test2.png",
+            label_body(4, "deleted", 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["sidecar"]["warning"].is_string(), "{body}");
+        let label = std::fs::read_to_string(temp.path().join("labels/train/test2.txt"))
+            .expect("read label");
+        assert!(label.starts_with("4 "));
+        assert_eq!(std::fs::read_to_string(&sidecar).expect("read"), "{broken");
+
+        let broken_label = temp.path().join("labels/train/test1.txt");
+        std::fs::write(&broken_label, "0 0.1 nope\n").expect("write label");
+        let uri = "/api/labels?image_path=train/test1.jpg";
+        let (status, body) = send_json(&app, "GET", uri, serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, _) = send_json(&app, "PUT", uri, label_body(1, "added", 1)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            std::fs::read_to_string(&broken_label).expect("read"),
+            "0 0.1 nope\n"
+        );
     }
 
     async fn send(
@@ -2197,6 +2580,8 @@ mod tests {
                 pixel_bbox: yoda_core::PixelBBox::new(0.0, 0.0, 1.0, 1.0),
                 visible: true,
             }],
+            edit: None,
+            visit_started: None,
         })
         .expect("serialize");
         let response = app

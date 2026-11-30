@@ -6,10 +6,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use yoda_app::{
     AccessMode, AppAction, AppEffect, AppState, InteractionMode, LoadedImage,
-    apply_action,
+    StatusFilter, apply_action,
 };
-use yoda_core::{LabelObject, LabelType, Point, RenderOptions, render_labels_to_svg};
-use yoda_data::{DatasetStats, FilterMode, FlatNode, NodeIcon, NodeKind};
+use yoda_core::{
+    LabelObject, LabelType, PixelBBox, Point, RenderOptions, render_labels_to_svg,
+};
+use yoda_data::{
+    DatasetStats, FilterMode, FlatNode, InstanceHint, LabelEdit, NodeIcon, NodeKind,
+    SidecarSummary,
+};
 
 pub const PAN_ZOOM_SCRIPT: &str = r#"
 (function () {
@@ -70,6 +75,13 @@ pub const PAN_ZOOM_SCRIPT: &str = r#"
 
         controller.stage.style.transform = `translate(${controller.panX}px, ${controller.panY}px) scale(${controller.zoom})`;
         controller.container.dataset.zoom = controller.zoom.toFixed(2);
+        // Image pixels per screen pixel: sizes vertex handles and hint marks
+        // in the SVG overlays so they look the same at every zoom level.
+        const image = controller.stage.querySelector('img.main-image');
+        const shown = image ? image.getBoundingClientRect().width : 0;
+        if (image && image.naturalWidth && shown) {
+            controller.container.style.setProperty('--yoda-unit', String(image.naturalWidth / shown));
+        }
         controller.container.style.cursor = controller.dragging ? 'grabbing' : 'grab';
     }
 
@@ -134,6 +146,10 @@ pub const PAN_ZOOM_SCRIPT: &str = r#"
             if (controller.container && controller.container.dataset.drawMode === 'true') {
                 return;
             }
+            // Vertex handles and polygon edges handle their own drags and clicks.
+            if (event.target.closest && event.target.closest('[data-no-pan]')) {
+                return;
+            }
 
             controller.dragging = true;
             controller.lastX = event.clientX;
@@ -169,6 +185,9 @@ pub const PAN_ZOOM_SCRIPT: &str = r#"
         controller.container.addEventListener('wheel', onWheel, { passive: false });
         controller.container.addEventListener('mousedown', onMouseDown);
         controller.container.addEventListener('dblclick', onDoubleClick);
+        // `load` does not bubble: listen in the capture phase for the image.
+        controller.container.addEventListener('load', handleContainerMutations, true);
+        window.addEventListener('resize', handleContainerMutations);
         window.addEventListener('mousemove', onMouseMove);
         window.addEventListener('mouseup', stopDragging);
         window.addEventListener('mouseleave', stopDragging);
@@ -182,6 +201,8 @@ pub const PAN_ZOOM_SCRIPT: &str = r#"
             controller.container.removeEventListener('wheel', onWheel);
             controller.container.removeEventListener('mousedown', onMouseDown);
             controller.container.removeEventListener('dblclick', onDoubleClick);
+            controller.container.removeEventListener('load', handleContainerMutations, true);
+            window.removeEventListener('resize', handleContainerMutations);
             window.removeEventListener('mousemove', onMouseMove);
             window.removeEventListener('mouseup', stopDragging);
             window.removeEventListener('mouseleave', stopDragging);
@@ -226,13 +247,40 @@ pub const DRAW_SCRIPT: &str = r#"
         return event.key === arrow || event.key.toLowerCase() === letter;
     }
 
+    function plainKey(event) {
+        return !(event.ctrlKey || event.metaKey || event.altKey);
+    }
+
+    function clickKey(event, id) {
+        const btn = document.getElementById(id);
+        if (btn) { event.preventDefault(); btn.click(); }
+    }
+
     // Route keyboard shortcuts to hidden Dioxus buttons so they work without
     // requiring explicit focus on any particular element.
     document.addEventListener('keydown', function (event) {
+        // Ctrl/Cmd+Enter (mark reviewed & next) also works in the class dropdown.
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+            clickKey(event, 'yoda-key-review');
+            return;
+        }
         const tag = ((event.target || {}).tagName || '').toUpperCase();
         if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') { return; }
 
-        if (event.key === 'Delete' || event.key === 'Backspace') {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+            && event.key.toLowerCase() === 'z') {
+            clickKey(event, 'yoda-key-undo');
+        } else if (plainKey(event) && event.key.toLowerCase() === 'g') {
+            clickKey(event, event.shiftKey ? 'yoda-key-flag-prev' : 'yoda-key-flag-next');
+        } else if (plainKey(event) && !event.shiftKey && event.key.toLowerCase() === 'c') {
+            // Open the class dropdown of the selected object; type-ahead picks the class.
+            const select = document.querySelector('.object-row.selected select:not([disabled])');
+            if (select) {
+                event.preventDefault();
+                select.focus();
+                try { select.showPicker(); } catch (error) { /* focus is enough */ }
+            }
+        } else if (event.key === 'Delete' || event.key === 'Backspace') {
             const btn = document.getElementById('yoda-key-delete');
             if (btn) { event.preventDefault(); btn.click(); }
         } else if (event.key === 'Escape') {
@@ -247,6 +295,13 @@ pub const DRAW_SCRIPT: &str = r#"
         } else if (event.key === 'Enter') {
             const btn = document.getElementById('yoda-key-enter');
             if (btn) { event.preventDefault(); btn.click(); }
+        }
+    });
+
+    // After a class was picked, give the keys back to the shortcuts above.
+    document.addEventListener('change', function (event) {
+        if (event.target.closest && event.target.closest('.object-row')) {
+            event.target.blur();
         }
     });
 })();
@@ -377,6 +432,25 @@ button, select { font: inherit; }
 .review-title { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--warn); margin-bottom: 4px; }
 .message.review ul { margin: 0; padding-left: 18px; }
 .message.review li { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+.review-status-bar { display: flex; align-items: center; gap: 8px; margin: 0 10px 8px; font-size: 12px; color: var(--muted); flex: none; }
+.review-status-bar select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 3px 6px; font-size: 12px; }
+.tree-done { margin-left: auto; color: var(--good); flex: none; }
+.object-row { flex-wrap: wrap; }
+.object-row.flag-red { box-shadow: inset 3px 0 #ff453a; }
+.object-row.flag-yellow { box-shadow: inset 3px 0 #ffd60a; }
+.object-hint { flex-basis: 100%; padding-left: 14px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+/* Overlay sizes scale with --yoda-unit (image px per screen px, set by the pan/zoom script). */
+.vertex-handle { r: calc(var(--yoda-unit, 1) * 5px); fill: #fff; stroke: #1f6feb; stroke-width: calc(var(--yoda-unit, 1) * 1.5px); cursor: move; }
+.vertex-handle.selected { fill: #1f6feb; stroke: #fff; }
+.edge-hit { stroke: transparent; stroke-width: calc(var(--yoda-unit, 1) * 10px); cursor: copy; }
+.edit-outline { fill: none; stroke: #1f6feb; stroke-width: calc(var(--yoda-unit, 1) * 1.5px); }
+.hint-box { fill: none; stroke-width: calc(var(--yoda-unit, 1) * 2.5px); stroke-dasharray: calc(var(--yoda-unit, 1) * 7px) calc(var(--yoda-unit, 1) * 4px); }
+.hint-badge { r: calc(var(--yoda-unit, 1) * 9px); stroke: #161611; stroke-width: calc(var(--yoda-unit, 1) * 1.5px); }
+.hint-mark { font: bold calc(var(--yoda-unit, 1) * 12px) sans-serif; fill: #161611; }
+.hint.red .hint-box { stroke: #ff453a; }
+.hint.red .hint-badge { fill: #ff453a; }
+.hint.yellow .hint-box { stroke: #ffd60a; }
+.hint.yellow .hint-badge { fill: #ffd60a; }
 "#;
 
 /// Radius in image-pixel space of the "click here to close" zone on the first draw vertex.
@@ -389,6 +463,30 @@ struct LabelsResponse {
     width: u32,
     height: u32,
     labels: Vec<LabelObject>,
+    /// Dataset-relative image path.
+    #[serde(default)]
+    image_rel: String,
+    #[serde(default)]
+    visit_started: u64,
+    /// `None` when the server runs without sidecars.
+    #[serde(default)]
+    sidecar: Option<SidecarSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewStatusResponse {
+    statuses: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MarkReviewedResponse {
+    image_rel: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MarkReviewedRequest {
+    visit_started: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -470,6 +568,8 @@ struct DatasetSignals {
 #[derive(Debug, Clone, Serialize)]
 struct SaveLabelsRequest {
     labels: Vec<LabelObject>,
+    edit: LabelEdit,
+    visit_started: Option<u64>,
 }
 
 /// A pre-computed, flat row ready for rendering in the tree panel.
@@ -617,31 +717,11 @@ impl FilteredTree<'_> {
     }
 }
 
-/// Compute the tree rows shown when a class filter is active.
-/// Whether an image passes the class filter (an empty filter passes all).
-fn image_matches_filter(
-    class_index: &HashMap<String, Vec<u32>>,
-    image_path: &str,
-    filter_classes: &BTreeSet<u32>,
-    filter_mode: FilterMode,
-) -> bool {
-    if filter_classes.is_empty() {
-        return true;
-    }
-    let Some(class_ids) = class_index.get(image_path) else {
-        return false;
-    };
-    match filter_mode {
-        FilterMode::Any => class_ids.iter().any(|id| filter_classes.contains(id)),
-        FilterMode::All => filter_classes.iter().all(|id| class_ids.contains(id)),
-    }
-}
-
 /// One image in keyboard-navigation order.
 #[derive(Debug, Clone, PartialEq)]
 struct ImageStop {
     path: String,
-    /// `false` when the class filter hides it; navigation skips it.
+    /// `false` when the class or status filter hides it; navigation skips it.
     matches_filter: bool,
 }
 
@@ -650,9 +730,7 @@ struct ImageStop {
 fn image_order(
     nodes: &[FlatNode],
     children_map: &HashMap<Option<u32>, Vec<u32>>,
-    class_index: &HashMap<String, Vec<u32>>,
-    filter_classes: &BTreeSet<u32>,
-    filter_mode: FilterMode,
+    state: &AppState,
 ) -> Vec<ImageStop> {
     let children = |parent: Option<u32>| {
         children_map.get(&parent).into_iter().flatten().rev().copied()
@@ -667,12 +745,7 @@ fn image_order(
             NodeKind::Folder => stack.extend(children(Some(id))),
             NodeKind::Image => order.push(ImageStop {
                 path: node.path.clone(),
-                matches_filter: image_matches_filter(
-                    class_index,
-                    &node.path,
-                    filter_classes,
-                    filter_mode,
-                ),
+                matches_filter: state.image_matches_filter(&node.path),
             }),
         }
     }
@@ -699,12 +772,11 @@ fn neighbor_image<'a>(
     found.map(|stop| stop.path.as_str())
 }
 
+/// Compute the tree rows shown when a class or status filter is active.
 fn compute_filtered_rows(
     nodes: &[FlatNode],
     children_map: &HashMap<Option<u32>, Vec<u32>>,
-    class_index: &HashMap<String, Vec<u32>>,
-    filter_classes: &BTreeSet<u32>,
-    filter_mode: FilterMode,
+    state: &AppState,
     expanded_dirs: &std::collections::BTreeSet<u32>,
 ) -> Vec<VisibleRow> {
     use std::collections::HashSet;
@@ -713,13 +785,7 @@ fn compute_filtered_rows(
     let matching_image_ids: HashSet<u32> = nodes
         .iter()
         .filter(|node| {
-            node.kind == NodeKind::Image
-                && image_matches_filter(
-                    class_index,
-                    &node.path,
-                    filter_classes,
-                    filter_mode,
-                )
+            node.kind == NodeKind::Image && state.image_matches_filter(&node.path)
         })
         .map(|n| n.id)
         .collect();
@@ -882,6 +948,7 @@ pub fn App(api_base: Option<String>) -> Element {
                 }
                 match result {
                     Ok(response) => {
+                        let sidecar = response.sidecar.unwrap_or_default();
                         let loaded = LoadedImage {
                             image_path: PathBuf::from(&response.image_path),
                             label_path: PathBuf::from(&response.label_path),
@@ -890,12 +957,22 @@ pub fn App(api_base: Option<String>) -> Element {
                                 height: response.height,
                             },
                             labels: response.labels,
+                            visit_started: Some(response.visit_started),
+                            hints: sidecar.hints,
                         };
                         let effects =
                             reduce_state(app_state, AppAction::ImageLoaded(loaded));
                         run_effects(api_base_value.clone(), app_state, effects);
+                        if let Some(warning) = sidecar.warning {
+                            set_status_error(app_state, warning);
+                        }
                     }
-                    Err(error) => set_status_error(app_state, error),
+                    Err(error) => {
+                        // E.g. a label file that does not parse: show no labels
+                        // (and save none) instead of the previous image's.
+                        reduce_state(app_state, AppAction::ImageCleared);
+                        set_status_error(app_state, error);
+                    }
                 }
                 image_loading.set(false);
             });
@@ -906,14 +983,7 @@ pub fn App(api_base: Option<String>) -> Element {
     // when nodes, expanded state, or filter changes. All are pure client-side, no I/O.
     let children_map = use_memo(move || build_children_map(&flat_nodes.read()));
     let navigation_order = use_memo(move || {
-        let state = app_state.read();
-        image_order(
-            &flat_nodes.read(),
-            &children_map.read(),
-            &state.class_index,
-            &state.filter_classes,
-            state.filter_mode,
-        )
+        image_order(&flat_nodes.read(), &children_map.read(), &app_state.read())
     });
     // Select the previous/next image (keyboard), opening its folders.
     let step_image = move |forward: bool| {
@@ -931,6 +1001,46 @@ pub fn App(api_base: Option<String>) -> Element {
         }
         selected_image_path.set(Some(next));
     };
+    // Sidecar review: mark the open image done, then open the next one.
+    let mark_reviewed = move |_: Event<MouseData>| {
+        let Some(image_path) = selected_image_path.peek().clone() else {
+            return;
+        };
+        let Some(visit_started) = app_state.peek().visit_started else {
+            return;
+        };
+        if app_state.peek().review_statuses.is_none() {
+            return; // sidecars are off
+        }
+        let api_base_value = api_base();
+        spawn(async move {
+            match post_mark_reviewed(&api_base_value, &image_path, visit_started).await
+            {
+                Ok(response) => {
+                    reduce_state(
+                        app_state,
+                        AppAction::ReviewStatusChanged {
+                            image_path: response.image_rel,
+                            status: response.status,
+                        },
+                    );
+                    step_image(true);
+                }
+                Err(error) => set_status_error(
+                    app_state,
+                    format!("Could not mark the image reviewed: {error}"),
+                ),
+            }
+        });
+    };
+    let selected_object = use_memo(move || app_state.read().selected_object_index);
+    use_effect(move || {
+        if selected_object().is_some() {
+            let _ = document::eval(
+                "requestAnimationFrame(() => document.querySelector('.object-row.selected')?.scrollIntoView({ block: 'nearest' }));",
+            );
+        }
+    });
     // Keep the selected row visible, e.g. after keyboard navigation.
     use_effect(move || {
         if selected_image_path().is_some() {
@@ -946,24 +1056,11 @@ pub fn App(api_base: Option<String>) -> Element {
         let state = app_state();
         let query = search_query.read().trim().to_lowercase();
         if !query.is_empty() {
-            let class_filter_active = !state.filter_classes.is_empty();
             nodes
                 .iter()
                 .filter(|n| n.kind == NodeKind::Image)
                 .filter(|n| n.path.to_lowercase().contains(&query))
-                .filter(|n| {
-                    !class_filter_active
-                        || state.class_index.get(&n.path).is_some_and(|ids| match state
-                            .filter_mode
-                        {
-                            FilterMode::Any => {
-                                ids.iter().any(|id| state.filter_classes.contains(id))
-                            }
-                            FilterMode::All => {
-                                state.filter_classes.iter().all(|id| ids.contains(id))
-                            }
-                        })
-                })
+                .filter(|n| state.image_matches_filter(&n.path))
                 .take(500)
                 .map(|n| VisibleRow {
                     id: n.id,
@@ -975,17 +1072,10 @@ pub fn App(api_base: Option<String>) -> Element {
                     is_expanded: false,
                 })
                 .collect()
-        } else if state.filter_classes.is_empty() {
+        } else if !state.filter_active() {
             compute_visible_rows(&nodes, &map, &expanded)
         } else {
-            compute_filtered_rows(
-                &nodes,
-                &map,
-                &state.class_index,
-                &state.filter_classes,
-                state.filter_mode,
-                &expanded,
-            )
+            compute_filtered_rows(&nodes, &map, &state, &expanded)
         }
     });
 
@@ -998,19 +1088,7 @@ pub fn App(api_base: Option<String>) -> Element {
             .iter()
             .filter(|n| n.kind == NodeKind::Image)
             .filter(|n| query.is_empty() || n.path.to_lowercase().contains(&query))
-            .filter(|n| {
-                state.filter_classes.is_empty()
-                    || state.class_index.get(&n.path).is_some_and(|ids| {
-                        match state.filter_mode {
-                            FilterMode::Any => {
-                                ids.iter().any(|id| state.filter_classes.contains(id))
-                            }
-                            FilterMode::All => {
-                                state.filter_classes.iter().all(|id| ids.contains(id))
-                            }
-                        }
-                    })
-            })
+            .filter(|n| state.image_matches_filter(&n.path))
             .map(|n| n.path.clone())
             .collect::<Vec<String>>()
     });
@@ -1069,6 +1147,30 @@ pub fn App(api_base: Option<String>) -> Element {
         .map(|dims| format!("{} x {}", dims.width, dims.height))
         .unwrap_or_else(|| String::from("-"));
     let mode_text = if state_value.is_locked() { "Viewer" } else { "Edit" };
+    let review_progress = state_value.review_progress();
+    let sidecars_on = state_value.review_statuses.is_some();
+    let label_hints = state_value
+        .label_hints()
+        .into_iter()
+        .map(|hint| hint.filter(|_| state_value.show_hints).cloned())
+        .collect::<Vec<_>>();
+    // Dashed boxes with a badge for red and yellow instances, over any class color.
+    let hint_boxes = visible_labels
+        .iter()
+        .zip(&label_hints)
+        .filter(|(label, _)| label.visible)
+        .filter_map(|(label, hint)| match hint.as_ref()?.bucket.as_str() {
+            "red" => Some((label.pixel_bbox, true)),
+            "yellow" => Some((label.pixel_bbox, false)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // The selected polygon gets vertex handles (edit mode, editing unlocked).
+    let edit_polygon = state_value
+        .selected_object_index
+        .and_then(|index| visible_labels.iter().find(|label| label.index == index))
+        .filter(|label| label.visible && label.label_type == LabelType::Polygon)
+        .cloned();
     let review_value = review();
     let current_issues = review_value
         .as_ref()
@@ -1121,6 +1223,32 @@ pub fn App(api_base: Option<String>) -> Element {
                                 "{review.warning_count} CSV "
                                 if review.warning_count == 1 { "row was" } else { "rows were" }
                                 " skipped or adjusted (hover for details)"
+                            }
+                        }
+                    }
+                    if sidecars_on {
+                        div { class: "review-status-bar",
+                            select {
+                                title: "Show images by sidecar review status",
+                                value: match state_value.status_filter {
+                                    StatusFilter::All => "all",
+                                    StatusFilter::Todo => "todo",
+                                    StatusFilter::Done => "done",
+                                },
+                                onchange: move |event| {
+                                    let filter = match event.value().as_str() {
+                                        "todo" => StatusFilter::Todo,
+                                        "done" => StatusFilter::Done,
+                                        _ => StatusFilter::All,
+                                    };
+                                    reduce_state(app_state, AppAction::SetStatusFilter(filter));
+                                },
+                                option { value: "all", "All" }
+                                option { value: "todo", "To do" }
+                                option { value: "done", "Done" }
+                            }
+                            if let Some((done, total)) = review_progress {
+                                span { title: "Reviewed images: done / (to do + done)", "{done} / {total} reviewed" }
                             }
                         }
                     }
@@ -1209,6 +1337,11 @@ pub fn App(api_base: Option<String>) -> Element {
                                     .as_ref()
                                     .and_then(|review| review.issues.get(&row.path))
                                     .map(|issues| issues.join("\n")),
+                                done: state_value
+                                    .review_statuses
+                                    .as_ref()
+                                    .and_then(|statuses| statuses.get(&row.path))
+                                    .is_some_and(|status| status == "done"),
                                 thumbnail_url: (searching && row.kind == NodeKind::Image).then(|| {
                                     build_endpoint(
                                         &api_base(),
@@ -1319,6 +1452,26 @@ pub fn App(api_base: Option<String>) -> Element {
                             },
                             "Class Name"
                         }
+                        if sidecars_on {
+                            button {
+                                class: if state_value.show_hints { "active" } else { "" },
+                                title: "Show review hints: red and yellow instances are marked (G / Shift+G to jump between them)",
+                                onclick: move |_| {
+                                    reduce_state(app_state, AppAction::ToggleHints);
+                                },
+                                "Hints"
+                            }
+                        }
+                    }
+                    if sidecars_on && selected_image_src.is_some() {
+                        div { class: "toolbar-group",
+                            button {
+                                title: "Mark this image reviewed and open the next one (Ctrl+Enter / Cmd+Enter)",
+                                disabled: state_value.visit_started.is_none(),
+                                onclick: mark_reviewed,
+                                "Mark reviewed & next"
+                            }
+                        }
                     }
                     div { class: "toolbar-group",
                         button {
@@ -1345,6 +1498,15 @@ pub fn App(api_base: Option<String>) -> Element {
                                     run_effects(api_base(), app_state, effects);
                                 },
                                 "Draw Polygon"
+                            }
+                            button {
+                                title: "Undo the last label edit on this image (Ctrl+Z / Cmd+Z)",
+                                disabled: state_value.undo_stack.is_empty(),
+                                onclick: move |_| {
+                                    let effects = reduce_state(app_state, AppAction::Undo);
+                                    run_effects(api_base(), app_state, effects);
+                                },
+                                "Undo"
                             }
                             select {
                                 value: "{state_value.drawing_class_id}",
@@ -1409,6 +1571,33 @@ pub fn App(api_base: Option<String>) -> Element {
                         id: "yoda-key-prev",
                         style: "display:none;",
                         onclick: move |_| step_image(false),
+                    }
+                    button {
+                        id: "yoda-key-undo",
+                        style: "display:none;",
+                        onclick: move |_| {
+                            let effects = reduce_state(app_state, AppAction::Undo);
+                            run_effects(api_base(), app_state, effects);
+                        }
+                    }
+                    button {
+                        id: "yoda-key-review",
+                        style: "display:none;",
+                        onclick: mark_reviewed,
+                    }
+                    button {
+                        id: "yoda-key-flag-next",
+                        style: "display:none;",
+                        onclick: move |_| {
+                            reduce_state(app_state, AppAction::SelectFlagged { forward: true });
+                        }
+                    }
+                    button {
+                        id: "yoda-key-flag-prev",
+                        style: "display:none;",
+                        onclick: move |_| {
+                            reduce_state(app_state, AppAction::SelectFlagged { forward: false });
+                        }
                     }
                     button {
                         id: "yoda-key-enter",
@@ -1510,6 +1699,13 @@ pub fn App(api_base: Option<String>) -> Element {
                                     if let Some(overlay_src) = overlay_data_uri {
                                         img { class: "overlay-image", src: overlay_src, alt: "Label overlay" }
                                     }
+                                    if let Some(dims) = state_value.image_dimensions.filter(|_| !hint_boxes.is_empty()) {
+                                        HintLayer {
+                                            boxes: hint_boxes.clone(),
+                                            image_width: dims.width,
+                                            image_height: dims.height,
+                                        }
+                                    }
                                     if is_unlocked {
                                         if let Some(dims) = state_value.image_dimensions {
                                             CanvasOverlay {
@@ -1518,6 +1714,21 @@ pub fn App(api_base: Option<String>) -> Element {
                                                 image_height: dims.height,
                                                 interaction_mode: state_value.interaction_mode,
                                                 drawing_vertices: state_value.drawing_vertices.clone(),
+                                                edit_polygon: edit_polygon.clone(),
+                                                selected_vertex: state_value.selected_vertex,
+                                                onselectvertex: move |vertex: usize| {
+                                                    reduce_state(app_state, AppAction::SelectVertex(Some(vertex)));
+                                                },
+                                                onmovevertex: move |(vertex, point): (usize, Point)| {
+                                                    let Some(label_index) = app_state.peek().selected_object_index else { return };
+                                                    let effects = reduce_state(app_state, AppAction::MoveVertex { label_index, vertex, point });
+                                                    run_effects(api_base(), app_state, effects);
+                                                },
+                                                oninsertvertex: move |(at, point): (usize, Point)| {
+                                                    let Some(label_index) = app_state.peek().selected_object_index else { return };
+                                                    let effects = reduce_state(app_state, AppAction::InsertVertex { label_index, at, point });
+                                                    run_effects(api_base(), app_state, effects);
+                                                },
                                                 onselect: move |label_idx: usize| {
                                                     let effects = reduce_state(app_state, AppAction::ToggleSelection { label_index: Some(label_idx) });
                                                     run_effects(api_base(), app_state, effects);
@@ -1625,9 +1836,10 @@ pub fn App(api_base: Option<String>) -> Element {
                     }
                     div { class: "section-title", "Objects" }
                     div { class: "objects-scroll",
-                        for label in state_value.current_labels.iter().cloned() {
+                        for (label, hint) in state_value.current_labels.iter().cloned().zip(label_hints.iter().cloned()) {
                             ObjectRow {
                                 key: "object-{label.index}",
+                                hint,
                                 label: label.clone(),
                                 class_name: state_value.class_map.get(&label.class_id).cloned().unwrap_or_else(|| format!("class {}", label.class_id)),
                                 rgb: color_map().get(&label.class_id).copied().unwrap_or_else(|| yoda_core::default_color_for_class(label.class_id)),
@@ -1758,6 +1970,8 @@ fn FlatNodeView(
     row: VisibleRow,
     /// Tooltip (issue descriptions in review mode).
     title: Option<String>,
+    /// Sidecar review status is `done`.
+    done: bool,
     selected_image_path: Option<String>,
     ontoggle: EventHandler<u32>,
     onselect: EventHandler<String>,
@@ -1806,6 +2020,9 @@ fn FlatNodeView(
                     TreeNodeIcon { icon }
                 }
                 span { class: "tree-label", "{row.name}" }
+                if done {
+                    span { class: "tree-done", title: "Reviewed", "✓" }
+                }
             }
         }
     }
@@ -1832,6 +2049,8 @@ fn ClassLegendRow(
 #[component]
 fn ObjectRow(
     label: LabelObject,
+    /// Review hint from the sidecar, if the label matches one.
+    hint: Option<InstanceHint>,
     class_name: String,
     rgb: (u8, u8, u8),
     is_selected: bool,
@@ -1844,7 +2063,22 @@ fn ObjectRow(
     ondelete: EventHandler<usize>,
 ) -> Element {
     let color = format!("rgb({},{},{})", rgb.0, rgb.1, rgb.2);
-    let row_class = if is_selected { "object-row selected" } else { "object-row" };
+    let flag = match hint.as_ref().map(|hint| hint.bucket.as_str()) {
+        Some("red") => " flag-red",
+        Some("yellow") => " flag-yellow",
+        _ => "",
+    };
+    let row_class =
+        format!("object-row{}{flag}", if is_selected { " selected" } else { "" });
+    let hint_text = hint.map(|hint| {
+        let mut parts = vec![hint.bucket];
+        parts.extend(hint.p_correct.map(|p| format!("p {p:.2}")));
+        if !hint.reasons.is_empty() {
+            parts.push(hint.reasons.join(", "));
+        }
+        parts.extend(hint.alt_class.map(|alt| format!("alt: {alt}")));
+        parts.join(" · ")
+    });
     let object_kind = match label.label_type {
         yoda_core::LabelType::Bbox => "bbox",
         yoda_core::LabelType::Polygon => "polygon",
@@ -1889,12 +2123,52 @@ fn ObjectRow(
                 },
                 "Delete"
             }
+            if let Some(hint_text) = hint_text {
+                div { class: "object-hint", "{hint_text}" }
+            }
         }
     }
 }
 
-/// Combined SVG overlay for both edit mode (dblclick-to-select hit areas) and
-/// draw mode (click to place polygon vertices, click first vertex to close).
+/// Review-hint marks (dashed box and badge) for red and yellow instances.
+#[component]
+fn HintLayer(
+    boxes: Vec<(PixelBBox, bool)>,
+    image_width: u32,
+    image_height: u32,
+) -> Element {
+    rsx! {
+        svg {
+            style: "position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible;",
+            "viewBox": "0 0 {image_width} {image_height}",
+            "preserveAspectRatio": "xMinYMin meet",
+            for (i, (bbox, red)) in boxes.into_iter().enumerate() {
+                g { key: "{i}", class: if red { "hint red" } else { "hint yellow" },
+                    rect {
+                        class: "hint-box",
+                        x: "{bbox.x}",
+                        y: "{bbox.y}",
+                        width: "{bbox.width}",
+                        height: "{bbox.height}",
+                    }
+                    circle { class: "hint-badge", cx: "{bbox.x}", cy: "{bbox.y}", r: "9" }
+                    text {
+                        class: "hint-mark",
+                        x: "{bbox.x}",
+                        y: "{bbox.y}",
+                        "text-anchor": "middle",
+                        "dominant-baseline": "central",
+                        if red { "!" } else { "?" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Combined SVG overlay for edit mode (dblclick-to-select hit areas, vertex
+/// handles of the selected polygon) and draw mode (click to place polygon
+/// vertices, click first vertex to close).
 #[component]
 fn CanvasOverlay(
     labels: Vec<LabelObject>,
@@ -1902,11 +2176,50 @@ fn CanvasOverlay(
     image_height: u32,
     interaction_mode: InteractionMode,
     drawing_vertices: Vec<Point>,
+    /// Selected polygon: drag a handle to move a vertex, click an edge to
+    /// insert one.
+    edit_polygon: Option<LabelObject>,
+    selected_vertex: Option<usize>,
     onselect: EventHandler<usize>,
     onaddvertex: EventHandler<Point>,
     onfinishdrawing: EventHandler<()>,
+    onselectvertex: EventHandler<usize>,
+    onmovevertex: EventHandler<(usize, Point)>,
+    oninsertvertex: EventHandler<(usize, Point)>,
 ) -> Element {
     let mut cursor: Signal<Option<(f32, f32)>> = use_signal(|| None);
+    // Vertex being dragged: (index, current position, moved yet). The move is
+    // saved once, on release.
+    let mut drag: Signal<Option<(usize, Point, bool)>> = use_signal(|| None);
+    let mut finish_drag = move || {
+        if let Some((vertex, point, true)) = drag() {
+            onmovevertex.call((vertex, point));
+        }
+        drag.set(None);
+    };
+    let edit_points = edit_polygon
+        .filter(|_| interaction_mode == InteractionMode::Edit)
+        .map(|label| {
+            let mut points = label.pixel_points;
+            if let Some((vertex, point, true)) = drag()
+                && let Some(dragged) = points.get_mut(vertex)
+            {
+                *dragged = point;
+            }
+            points
+        });
+    let edit_outline = edit_points.as_ref().map(|points| {
+        points.iter().map(|p| format!("{},{}", p.x, p.y)).collect::<Vec<_>>().join(" ")
+    });
+    let edit_edges = edit_points
+        .as_ref()
+        .filter(|_| drag().is_none())
+        .map(|points| {
+            (0..points.len())
+                .map(|i| (i, points[i], points[(i + 1) % points.len()]))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let is_draw = interaction_mode == InteractionMode::Draw;
     let n = drawing_vertices.len();
     let can_close = n >= 3;
@@ -1956,6 +2269,61 @@ fn CanvasOverlay(
             if !is_draw {
                 for label in labels.into_iter().filter(|l| l.visible) {
                     HitAreaShape { key: "{label.index}", label, onselect }
+                }
+            }
+
+            // ── Edit mode: vertex editing of the selected polygon ──
+            if let Some(outline) = edit_outline {
+                polygon { class: "edit-outline", points: "{outline}", "pointer-events": "none" }
+            }
+            for (i, from, to) in edit_edges {
+                line {
+                    key: "edge-{i}",
+                    class: "edge-hit",
+                    "data-no-pan": "true",
+                    "pointer-events": "stroke",
+                    x1: "{from.x}", y1: "{from.y}", x2: "{to.x}", y2: "{to.y}",
+                    onclick: move |event: Event<MouseData>| {
+                        event.stop_propagation();
+                        let c = event.element_coordinates();
+                        oninsertvertex.call((i + 1, Point::new(c.x as f32, c.y as f32)));
+                    },
+                }
+            }
+            for (i, point) in edit_points.iter().flatten().copied().enumerate() {
+                circle {
+                    key: "vertex-{i}",
+                    class: if selected_vertex == Some(i) { "vertex-handle selected" } else { "vertex-handle" },
+                    "data-no-pan": "true",
+                    "pointer-events": "all",
+                    cx: "{point.x}", cy: "{point.y}", r: "5",
+                    onmousedown: move |event: Event<MouseData>| {
+                        event.stop_propagation();
+                        onselectvertex.call(i);
+                        drag.set(Some((i, point, false)));
+                    },
+                }
+            }
+            if drag().is_some() {
+                // Captures the pointer while a vertex is dragged.
+                rect {
+                    x: "0",
+                    y: "0",
+                    width: "{image_width}",
+                    height: "{image_height}",
+                    fill: "transparent",
+                    "data-no-pan": "true",
+                    "pointer-events": "all",
+                    style: "cursor: move;",
+                    onmousemove: move |event: Event<MouseData>| {
+                        let c = event.element_coordinates();
+                        if let Some(dragged) = drag.write().as_mut() {
+                            dragged.1 = Point::new(c.x as f32, c.y as f32);
+                            dragged.2 = true;
+                        }
+                    },
+                    onmouseup: move |_| finish_drag(),
+                    onmouseleave: move |_| finish_drag(),
                 }
             }
 
@@ -2126,18 +2494,45 @@ fn reduce_state(mut app_state: Signal<AppState>, action: AppAction) -> Vec<AppEf
 fn run_effects(api_base: String, app_state: Signal<AppState>, effects: Vec<AppEffect>) {
     for effect in effects {
         match effect {
-            AppEffect::PersistLabels { image_path, labels } => {
+            AppEffect::PersistLabels { image_path, labels, edit } => {
                 let mut app_state = app_state;
                 let api_base = api_base.clone();
+                let request = SaveLabelsRequest {
+                    labels,
+                    edit,
+                    visit_started: app_state.peek().visit_started,
+                };
                 spawn(async move {
-                    match save_labels(&api_base, &image_path.to_string_lossy(), labels)
-                        .await
+                    match save_labels(
+                        &api_base,
+                        &image_path.to_string_lossy(),
+                        &request,
+                    )
+                    .await
                     {
-                        Ok(_) => {
-                            let mut state = app_state.write();
-                            state.status.status_text =
-                                Some(String::from("Labels saved"));
-                            state.status.error_text = None;
+                        Ok(response) => {
+                            {
+                                let mut state = app_state.write();
+                                state.status.status_text =
+                                    Some(String::from("Labels saved"));
+                                state.status.error_text = None;
+                            }
+                            let sidecar = response.sidecar.unwrap_or_default();
+                            if let Some(warning) = sidecar.warning {
+                                set_status_error(
+                                    app_state,
+                                    format!("Labels saved, but: {warning}"),
+                                );
+                            }
+                            if let Some(status) = sidecar.status {
+                                reduce_state(
+                                    app_state,
+                                    AppAction::ReviewStatusChanged {
+                                        image_path: response.image_rel,
+                                        status,
+                                    },
+                                );
+                            }
                         }
                         Err(error) => set_status_error(app_state, error),
                     }
@@ -2350,6 +2745,12 @@ async fn refresh_dataset_view(api_base: &str, signals: DatasetSignals) {
         }
         Err(error) => set_status_error(app_state, error),
     }
+    match fetch_json::<ReviewStatusResponse>(api_base, "/api/review-status").await {
+        Ok(response) => {
+            reduce_state(app_state, AppAction::ReviewStatusesLoaded(response.statuses));
+        }
+        Err(error) => set_status_error(app_state, error),
+    }
     tree_loading.set(false);
 }
 
@@ -2411,8 +2812,8 @@ async fn refresh_index(api_base: &str) -> Result<(), String> {
 async fn save_labels(
     api_base: &str,
     image_path: &str,
-    labels: Vec<LabelObject>,
-) -> Result<(), String> {
+    request: &SaveLabelsRequest,
+) -> Result<LabelsResponse, String> {
     let client = reqwest::Client::new();
     let endpoint = build_endpoint(
         api_base,
@@ -2420,16 +2821,39 @@ async fn save_labels(
     );
     let response = client
         .put(endpoint)
-        .json(&SaveLabelsRequest { labels })
+        .json(request)
         .send()
         .await
         .map_err(|error| error.to_string())?;
 
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(error_text(response).await)
+    if !response.status().is_success() {
+        return Err(error_text(response).await);
     }
+    response.json().await.map_err(|error| error.to_string())
+}
+
+async fn post_mark_reviewed(
+    api_base: &str,
+    image_path: &str,
+    visit_started: u64,
+) -> Result<MarkReviewedResponse, String> {
+    let endpoint = build_endpoint(
+        api_base,
+        &format!(
+            "/api/review-status/done?image_path={}",
+            urlencoding::encode(image_path)
+        ),
+    );
+    let response = reqwest::Client::new()
+        .post(endpoint)
+        .json(&MarkReviewedRequest { visit_started })
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(error_text(response).await);
+    }
+    response.json().await.map_err(|error| error.to_string())
 }
 
 async fn fetch_json<T>(api_base: &str, path: &str) -> Result<T, String>
@@ -2511,6 +2935,7 @@ fn TreeNodeIcon(icon: NodeIcon) -> Element {
 mod tests {
     use std::collections::{BTreeSet, HashMap};
 
+    use yoda_app::{AppState, StatusFilter};
     use yoda_data::{FilterMode, FlatNode, NodeKind};
 
     use super::{
@@ -2541,6 +2966,19 @@ mod tests {
         (nodes, class_index)
     }
 
+    fn filtered(
+        class_index: HashMap<String, Vec<u32>>,
+        filter: &[u32],
+        mode: FilterMode,
+    ) -> AppState {
+        AppState {
+            class_index,
+            filter_classes: filter.iter().copied().collect(),
+            filter_mode: mode,
+            ..AppState::default()
+        }
+    }
+
     fn rows(
         filter: &[u32],
         mode: FilterMode,
@@ -2551,9 +2989,7 @@ mod tests {
         compute_filtered_rows(
             &nodes,
             &children,
-            &class_index,
-            &filter.iter().copied().collect(),
-            mode,
+            &filtered(class_index, filter, mode),
             &expanded.iter().copied().collect::<BTreeSet<_>>(),
         )
         .into_iter()
@@ -2611,9 +3047,7 @@ mod tests {
         let order = image_order(
             &nodes,
             &children,
-            &class_index,
-            &BTreeSet::from([2]),
-            FilterMode::Any,
+            &filtered(class_index, &[2], FilterMode::Any),
         );
         let listed: Vec<(&str, bool)> = order
             .iter()
@@ -2623,6 +3057,33 @@ mod tests {
             listed,
             [("a/sub/y.jpg", true), ("a/x.jpg", false), ("b/z.jpg", true)]
         );
+    }
+
+    #[test]
+    fn status_filter_hides_images_in_tree_and_navigation() {
+        let (nodes, class_index) = sample();
+        let children = build_children_map(&nodes);
+        let state = AppState {
+            review_statuses: Some(HashMap::from([
+                (String::from("a/x.jpg"), String::from("done")),
+                (String::from("b/z.jpg"), String::from("todo")),
+            ])),
+            status_filter: StatusFilter::Todo,
+            ..filtered(class_index, &[], FilterMode::Any)
+        };
+        let rows: Vec<String> = compute_filtered_rows(
+            &nodes,
+            &children,
+            &state,
+            &BTreeSet::from([0, 1, 4]),
+        )
+        .into_iter()
+        .map(|row| row.path)
+        .collect();
+        assert_eq!(rows, ["b", "b/z.jpg"]);
+        let order = image_order(&nodes, &children, &state);
+        assert_eq!(neighbor_image(&order, Some("a/x.jpg"), true), Some("b/z.jpg"));
+        assert_eq!(neighbor_image(&order, Some("b/z.jpg"), false), None);
     }
 
     #[test]

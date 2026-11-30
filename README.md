@@ -30,6 +30,20 @@ All settings are read from environment variables (or a `.env` file):
 | `YODA_HOST` | Host for the web server | `127.0.0.1` |
 | `YODA_PORT` | Port for the web server | `8080` |
 | `YODA_REVIEW_CSV` | Review CSV: only show the images it lists (see [Review list](#review-list-csv)). Same as `--review-csv` | — |
+| `YODA_SIDECARS` | `1` or `true`: read and write a `.meta.json` sidecar next to every label file (see [Review with sidecars](#review-with-sidecars)) | off |
+| `YODA_REVIEWER` | Name written as `user` into every sidecar changelog entry YoDa adds | — |
+
+### Docker
+Run the container as your own user, so that the label files it writes belong to you, with the image root mounted read-only:
+
+```bash
+docker run --rm -p 8080:8080 --user "$(id -u):$(id -g)" \
+  -v /path/to/images:/data/images:ro \
+  -v /path/to/labels:/data/labels \
+  yoda-viewer
+```
+
+The user needs no account in the image. YoDa only writes below the label root: label files, sidecars, and its caches (`.yoda_index.sqlite`, `.yoda_thumbs/`), so that folder must be writable for that user.
 
 ## Features
 
@@ -76,6 +90,29 @@ images/A66/seq_01/seq_01_000122.jpg,labels/A66/seq_01/seq_01_000122.txt,"[high] 
 - **Change class**: select a new class from the dropdown next to any object — the label file is updated on disk automatically.
 - **Hide / show by class**: use the class-legend checkboxes.
 - **Hide / show individual objects**: use the eye-icon buttons in the object list.
+- **Edit polygon vertices** (Edit mode, editing unlocked): the selected polygon shows a handle on every vertex. Drag a handle to move the vertex (kept inside the image), click an edge to insert a vertex there, and select a handle and press <kbd>Delete</kbd> / <kbd>Backspace</kbd> to remove it (a polygon keeps at least 3). Without a selected vertex, <kbd>Delete</kbd> removes the object. Handles keep their size at every zoom level; each completed drag is saved once.
+- **Undo**: <kbd>Ctrl</kbd>+<kbd>Z</kbd> (<kbd>Cmd</kbd>+<kbd>Z</kbd> on macOS) or **Undo** reverts the last label edit on the open image (class change, delete, new polygon, vertex move/insert/delete), up to 50 steps. The history is dropped when another image is opened. An undo is saved like any edit.
+- **Safe writes**: label files are written to a temporary file and renamed over the original. A label file that does not parse is reported for its image and never overwritten.
+
+### Review with sidecars
+With `YODA_SIDECARS=1`, every label file `frame.txt` has a sidecar `frame.meta.json` next to it (also for labels given by `label_path` in a review CSV). It records where the label came from, its review state, a changelog, and review hints from an external pipeline (schema version 1):
+
+```json
+{
+  "schema_version": 1,
+  "image": "P17/TA_0712/frame_000123.jpg",
+  "source": {"type": "autolabel", "run_id": "2026-12-05_P17_r1"},
+  "review": {"status": "todo", "reviewed_at": null, "seconds_spent": null},
+  "changelog": [{"at": "2026-12-05T02:14:03Z", "actor": "autolabel", "action": "created", "label_sha256": "9f2c…"}],
+  "autolabel": {"instances": [{"bbox": [0.412, 0.53, 0.53, 0.624], "bucket": "yellow", "p_correct": 0.83, "reasons": ["cls_margin_low"], "alt_class": "uld_highloader"}]}
+}
+```
+
+- **What YoDa writes**: only the `review` block and the `changelog`; every other key is written back unchanged, atomically. Each label save updates one `edited` entry per image visit (`ops` counts `added`, `deleted`, `class_changed`, `geometry_changed`, `undone`), and *Mark reviewed* appends a `reviewed` entry. A missing sidecar is created on the first save (`source.type` is `manual` for a new label file, `unknown` otherwise). A sidecar YoDa cannot read (invalid JSON, `schema_version` above 1) is left alone with a warning; the label is still saved.
+- **Mark reviewed & next**: <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Enter</kbd>) or the toolbar button sets `review.status` to `done` with the time spent and opens the next image, honoring the filters.
+- **Review status**: reviewed images carry a ✓ in the tree. The status filter (*All*, *To do*, *Done*) above the class filter hides images in the tree and for keyboard navigation; images with another status or without a sidecar appear only under *All*. Next to it, the progress reads `done / (to do + done)` for the current image set.
+- **Review hints**: an object whose box matches an `autolabel.instances[].bbox` gets that hint. Red and yellow objects are marked with a dashed box and a badge (`!` red, `?` yellow), and the object list shows bucket, `p_correct`, reasons and `alt_class`. **Hints** in the toolbar toggles them. <kbd>G</kbd> / <kbd>Shift</kbd>+<kbd>G</kbd> select the next / previous flagged object (red first, then yellow), <kbd>C</kbd> opens the class dropdown of the selected object, so typing picks the class.
+- Without `YODA_SIDECARS`, YoDa reads and writes no sidecar and shows none of this.
 
 Remote data over sshfs (Azure Arc SSH): see section 13.2 of the user guide.
 

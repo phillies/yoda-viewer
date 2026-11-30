@@ -68,21 +68,19 @@ pub enum LabelError {
     Io(#[from] io::Error),
 }
 
+/// Parse a YOLO label file. A missing file has no labels; a file that cannot
+/// be read or parsed is an error, so that it is never mistaken for an empty one.
 pub fn parse_yolo_labels(
     file_path: impl AsRef<Path>,
     image_width: u32,
     image_height: u32,
-) -> Vec<LabelObject> {
-    let file_path = file_path.as_ref();
-    if !file_path.exists() {
-        return Vec::new();
-    }
-
-    let Ok(contents) = fs::read_to_string(file_path) else {
-        return Vec::new();
+) -> Result<Vec<LabelObject>, LabelError> {
+    let contents = match fs::read_to_string(file_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
-
-    parse_yolo_label_text(&contents, image_width, image_height).unwrap_or_default()
+    parse_yolo_label_text(&contents, image_width, image_height)
 }
 
 fn parse_yolo_label_text(
@@ -207,13 +205,26 @@ pub fn write_yolo_labels(
     file_path: impl AsRef<Path>,
     labels: &[LabelObject],
 ) -> Result<(), LabelError> {
-    let file_path = file_path.as_ref();
-    if let Some(parent) = file_path.parent() {
+    write_atomic(file_path.as_ref(), serialize_yolo_labels(labels).as_bytes())?;
+    Ok(())
+}
+
+/// Replace `path` with `contents` atomically: write a dot-prefixed temp file
+/// in the same directory, then rename it over the target.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
     }
-
-    fs::write(file_path, serialize_yolo_labels(labels))?;
-    Ok(())
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let temp = parent.join(format!(".{}.tmp", name.to_string_lossy()));
+    let result = fs::write(&temp, contents).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn serialize_yolo_labels(labels: &[LabelObject]) -> String {
@@ -357,7 +368,8 @@ mod tests {
     #[test]
     fn parse_segmentation_polygon() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480)
+            .expect("parse labels");
         assert_eq!(labels.len(), 2);
         let object = &labels[0];
         assert_eq!(object.class_id, 0);
@@ -371,7 +383,8 @@ mod tests {
     #[test]
     fn parse_bounding_box() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("train/test2.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("train/test2.txt"), 640, 480)
+            .expect("parse labels");
         assert_eq!(labels.len(), 1);
         let object = &labels[0];
         assert_eq!(object.class_id, 1);
@@ -383,21 +396,24 @@ mod tests {
     #[test]
     fn parse_empty_file() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("empty.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("empty.txt"), 640, 480)
+            .expect("parse labels");
         assert!(labels.is_empty());
     }
 
     #[test]
     fn parse_missing_file() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("missing.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("missing.txt"), 640, 480)
+            .expect("parse labels");
         assert!(labels.is_empty());
     }
 
     #[test]
     fn parse_multi_object_file() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480)
+            .expect("parse labels");
         assert_eq!(labels.len(), 2);
         assert_eq!(labels[0].class_id, 0);
         assert_eq!(labels[1].class_id, 2);
@@ -406,7 +422,8 @@ mod tests {
     #[test]
     fn label_indices_are_sequential() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480)
+            .expect("parse labels");
         assert_eq!(labels[0].index, 0);
         assert_eq!(labels[1].index, 1);
     }
@@ -414,7 +431,8 @@ mod tests {
     #[test]
     fn pixel_points_correctness() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480)
+            .expect("parse labels");
         approx_eq(labels[0].pixel_points[0].x, 64.0);
         approx_eq(labels[0].pixel_points[0].y, 96.0);
     }
@@ -422,18 +440,32 @@ mod tests {
     #[test]
     fn normalized_coords_preserved() {
         let temp = temp_label_dir();
-        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480);
+        let labels = parse_yolo_labels(temp.path().join("train/test1.txt"), 640, 480)
+            .expect("parse labels");
         approx_eq(labels[0].normalized_coords[0], 0.1);
         approx_eq(labels[0].normalized_coords[1], 0.2);
     }
 
     #[test]
-    fn malformed_input_returns_empty_from_file_api() {
+    fn malformed_file_is_an_error_not_empty() {
         let temp = TempDir::new().expect("create temp dir");
         let path = temp.path().join("bad.txt");
         fs::write(&path, "0 0.1 0.2 0.3\n").expect("write malformed file");
-        let labels = parse_yolo_labels(&path, 640, 480);
-        assert!(labels.is_empty());
+        assert!(parse_yolo_labels(&path, 640, 480).is_err());
+    }
+
+    #[test]
+    fn write_replaces_file_and_leaves_no_temp_file() {
+        let temp = TempDir::new().expect("create temp dir");
+        let out = temp.path().join("out.txt");
+        fs::write(&out, "old\n").expect("write old file");
+        write_yolo_labels(&out, &[sample_bbox()]).expect("write labels");
+        assert!(fs::read_to_string(&out).expect("read file").starts_with("1 "));
+        let names: Vec<_> = fs::read_dir(temp.path())
+            .expect("list dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["out.txt"]);
     }
 
     #[test]
@@ -447,7 +479,7 @@ mod tests {
         let temp = TempDir::new().expect("create temp dir");
         let out = temp.path().join("out.txt");
         write_yolo_labels(&out, &[sample_polygon()]).expect("write labels");
-        let reparsed = parse_yolo_labels(&out, 640, 480);
+        let reparsed = parse_yolo_labels(&out, 640, 480).expect("parse labels");
         assert_eq!(reparsed.len(), 1);
         assert_eq!(reparsed[0].class_id, 2);
         assert_eq!(reparsed[0].label_type, LabelType::Polygon);
@@ -460,7 +492,7 @@ mod tests {
         let temp = TempDir::new().expect("create temp dir");
         let out = temp.path().join("out.txt");
         write_yolo_labels(&out, &[sample_bbox()]).expect("write labels");
-        let reparsed = parse_yolo_labels(&out, 640, 480);
+        let reparsed = parse_yolo_labels(&out, 640, 480).expect("parse labels");
         assert_eq!(reparsed.len(), 1);
         assert_eq!(reparsed[0].class_id, 1);
         assert_eq!(reparsed[0].label_type, LabelType::Bbox);
@@ -473,7 +505,7 @@ mod tests {
         label.class_id = 5;
         let out = temp.path().join("out.txt");
         write_yolo_labels(&out, &[label]).expect("write labels");
-        let reparsed = parse_yolo_labels(&out, 640, 480);
+        let reparsed = parse_yolo_labels(&out, 640, 480).expect("parse labels");
         assert_eq!(reparsed[0].class_id, 5);
     }
 
@@ -558,7 +590,7 @@ mod tests {
             create_label_from_pixels(&points, 640, 480, 3, 0).expect("create label");
         let out = temp.path().join("new.txt");
         write_yolo_labels(&out, &[label]).expect("write labels");
-        let reparsed = parse_yolo_labels(&out, 640, 480);
+        let reparsed = parse_yolo_labels(&out, 640, 480).expect("parse labels");
         assert_eq!(reparsed.len(), 1);
         assert_eq!(reparsed[0].class_id, 3);
         assert_eq!(reparsed[0].label_type, LabelType::Polygon);
@@ -649,7 +681,7 @@ mod tests {
         let result = delete_label(&make_labels(3), 1);
         let out = temp.path().join("deleted.txt");
         write_yolo_labels(&out, &result).expect("write labels");
-        let reparsed = parse_yolo_labels(&out, 640, 480);
+        let reparsed = parse_yolo_labels(&out, 640, 480).expect("parse labels");
         assert_eq!(reparsed.len(), 2);
         assert_eq!(reparsed[0].class_id, 0);
         assert_eq!(reparsed[1].class_id, 2);

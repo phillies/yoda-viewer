@@ -18,6 +18,11 @@ pub struct YoDaSettings {
     /// Optional CSV listing the images (and label files) to review. When set,
     /// only the listed images are shown instead of the whole dataset.
     pub review_csv: Option<PathBuf>,
+    /// Read and write a `<label>.meta.json` sidecar next to every label file
+    /// (`YODA_SIDECARS`): review status, changelog and review hints.
+    pub sidecars: bool,
+    /// Name added as `user` to the changelog entries YoDa writes (`YODA_REVIEWER`).
+    pub reviewer: Option<String>,
 }
 
 impl Default for YoDaSettings {
@@ -30,6 +35,8 @@ impl Default for YoDaSettings {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         }
     }
 }
@@ -97,6 +104,10 @@ impl YoDaSettings {
                 "YODA_REVIEW_CSV" if !value.is_empty() => {
                     settings.review_csv = Some(PathBuf::from(value));
                 }
+                "YODA_SIDECARS" => {
+                    settings.sidecars = matches!(value.as_str(), "1" | "true");
+                }
+                "YODA_REVIEWER" if !value.is_empty() => settings.reviewer = Some(value),
                 "YODA_PORT" => {
                     settings.port = value
                         .parse::<u16>()
@@ -354,6 +365,22 @@ mod tests {
         assert_eq!(settings.label_base_path, PathBuf::from("example_data/labels"));
         assert_eq!(settings.port, 8080);
         assert_eq!(settings.color_map, None);
+    }
+
+    #[test]
+    fn sidecar_settings() {
+        let on = YoDaSettings::from_env_iter(vec![
+            ("YODA_SIDECARS", "true"),
+            ("YODA_REVIEWER", "anna"),
+        ])
+        .expect("load settings");
+        assert!(on.sidecars);
+        assert_eq!(on.reviewer.as_deref(), Some("anna"));
+        for value in ["0", "false", ""] {
+            let off = YoDaSettings::from_env_iter(vec![("YODA_SIDECARS", value)])
+                .expect("load settings");
+            assert!(!off.sidecars, "{value:?}");
+        }
     }
 
     #[test]

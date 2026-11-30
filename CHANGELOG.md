@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Added
+
+- add `.meta.json` label sidecars behind `YODA_SIDECARS`: every label save updates a per-visit `edited` changelog entry, missing sidecars are created, and unknown keys are preserved; `YODA_REVIEWER` adds the reviewer name to each entry
+- add review state: "Mark reviewed & next" (`Ctrl+Enter` / `Cmd+Enter`), a ✓ marker in the tree, an All / To do / Done status filter that keyboard navigation honors, and a progress counter (`GET /api/review-status`, `POST /api/review-status/done`)
+- add per-instance review hints from `autolabel.instances`: dashed boxes with badges for red and yellow instances, hint details in the object list, a Hints toggle, `G` / `Shift+G` to jump between flagged instances and `C` to open the class dropdown
+- add polygon vertex editing: drag handles to move vertices, click an edge to insert one, `Delete` / `Backspace` removes the selected vertex; handles keep their on-screen size at every zoom level
+- add undo (`Ctrl+Z` / `Cmd+Z` and an Undo button) for up to 50 label edits per image visit
+- document running the Docker image as a non-root user with `docker run --user`
+
+### Changed
+
+- write label files atomically (temporary file, then rename)
+- report label files that do not parse (HTTP 422) and refuse to overwrite them, instead of showing them as empty
+
 ## [0.3.0] - 2026-11-27
 
 ### Added

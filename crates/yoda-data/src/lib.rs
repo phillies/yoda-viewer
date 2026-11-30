@@ -1,11 +1,16 @@
 mod class_index;
 mod review;
+mod sidecar;
 
 pub use class_index::{
     ClassIndex, DatasetStats, FilterMode, INDEX_DB_FILE, RefreshStats,
     extract_class_ids, extract_class_ids_from_label_file,
 };
 pub use review::{ReviewEntry, ReviewError, ReviewList};
+pub use sidecar::{
+    InstanceHint, LabelEdit, SidecarError, SidecarSummary, Stamp, read_sidecar,
+    record_edit, record_review, review_status, rfc3339, sidecar_path, sidecar_summary,
+};
 
 use std::collections::HashMap;
 use std::fs;
@@ -213,7 +218,7 @@ impl DatasetRepository for LocalDatasetRepository {
     ) -> Result<Vec<LabelObject>, RepositoryError> {
         let label_path = self.label_path_for_image(image_path)?;
         let (width, height) = self.image_dimensions(image_path)?;
-        Ok(parse_yolo_labels(label_path, width, height))
+        Ok(parse_yolo_labels(label_path, width, height)?)
     }
 
     fn save_labels(
@@ -222,6 +227,9 @@ impl DatasetRepository for LocalDatasetRepository {
         labels: &[LabelObject],
     ) -> Result<(), RepositoryError> {
         let label_path = self.label_path_for_image(image_path)?;
+        // Never overwrite a label file that does not parse: it would lose its
+        // labels. The dimensions only scale pixel coordinates, unused here.
+        parse_yolo_labels(&label_path, 1, 1)?;
         write_yolo_labels(label_path, labels)?;
         Ok(())
     }
@@ -683,6 +691,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let label_path = repository
@@ -702,6 +712,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let labels = repository
@@ -721,6 +733,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let image_path = temp.path().join("images/train/test2.png");
@@ -730,6 +744,48 @@ mod tests {
         let written = fs::read_to_string(temp.path().join("labels/train/test2.txt"))
             .expect("read saved labels");
         assert!(written.starts_with("9 "));
+    }
+
+    #[test]
+    fn sidecar_follows_the_label_also_for_review_csv_paths() {
+        let temp = sample_dataset();
+        let image = temp.path().join("images/train/test1.jpg");
+        let custom = temp.path().join("labels/review/custom.txt");
+        let repository = LocalDatasetRepository::new(YoDaSettings {
+            image_base_path: temp.path().join("images"),
+            label_base_path: temp.path().join("labels"),
+            ..YoDaSettings::default()
+        });
+        let mirrored = repository.label_path_for_image(&image).expect("label");
+        assert_eq!(
+            crate::sidecar_path(&mirrored),
+            temp.path().join("labels/train/test1.meta.json")
+        );
+        let review = repository.with_label_overrides([(image.clone(), custom)].into());
+        let label = review.label_path_for_image(&image).expect("label");
+        assert_eq!(
+            crate::sidecar_path(&label),
+            temp.path().join("labels/review/custom.meta.json")
+        );
+    }
+
+    #[test]
+    fn malformed_label_file_is_reported_and_never_overwritten() {
+        let temp = sample_dataset();
+        let image = temp.path().join("images/train/test2.png");
+        let label = temp.path().join("labels/train/test2.txt");
+        let broken = "1 0.5 0.5 0.4 0.6\n2 0.1 oops 0.3 0.4\n";
+        fs::write(&label, broken).expect("write broken label");
+        let repository = LocalDatasetRepository::new(YoDaSettings {
+            image_base_path: temp.path().join("images"),
+            label_base_path: temp.path().join("labels"),
+            ..YoDaSettings::default()
+        });
+
+        let error = repository.load_labels(&image).expect_err("load must fail");
+        assert!(error.to_string().contains("line 2"), "{error}");
+        assert!(repository.save_labels(&image, &[]).is_err());
+        assert_eq!(fs::read_to_string(&label).expect("read label"), broken);
     }
 
     #[test]

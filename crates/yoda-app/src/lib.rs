@@ -4,9 +4,25 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yoda_core::{
-    LabelError, LabelObject, Point, create_label_from_pixels, delete_label,
+    LabelError, LabelObject, LabelType, Point, create_label_from_pixels, delete_label,
 };
-use yoda_data::{DatasetRepository, FilterMode, RepositoryError};
+use yoda_data::{
+    DatasetRepository, FilterMode, InstanceHint, LabelEdit, RepositoryError,
+};
+
+/// Undo steps kept per image visit.
+pub const UNDO_LIMIT: usize = 50;
+/// A review hint matches a label whose box is this close, per normalized coordinate.
+const HINT_BOX_TOLERANCE: f32 = 1e-4;
+
+/// Which images to show by sidecar `review.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Todo,
+    Done,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum InteractionMode {
@@ -73,6 +89,19 @@ pub struct AppState {
     pub filter_mode: FilterMode,
     /// Pre-fetched class index: dataset-relative path → list of class IDs.
     pub class_index: HashMap<String, Vec<u32>>,
+    /// Server time (unix seconds) the open image was loaded at: its visit.
+    pub visit_started: Option<u64>,
+    /// Review hints from the open image's sidecar.
+    pub hints: Vec<InstanceHint>,
+    pub show_hints: bool,
+    /// Dataset-relative path → sidecar `review.status` for the current image
+    /// set. `None` when sidecars are switched off.
+    pub review_statuses: Option<HashMap<String, String>>,
+    pub status_filter: StatusFilter,
+    /// Selected vertex of the selected polygon.
+    pub selected_vertex: Option<usize>,
+    /// Labels before each edit of the current visit, newest last.
+    pub undo_stack: Vec<Vec<LabelObject>>,
 }
 
 impl Default for AppState {
@@ -90,6 +119,13 @@ impl Default for AppState {
             filter_classes: BTreeSet::new(),
             filter_mode: FilterMode::default(),
             class_index: HashMap::new(),
+            visit_started: None,
+            hints: Vec::new(),
+            show_hints: true,
+            review_statuses: None,
+            status_filter: StatusFilter::default(),
+            selected_vertex: None,
+            undo_stack: Vec::new(),
             drawing_class_id: 0,
             show_bbox: false,
             show_segmask: true,
@@ -130,6 +166,86 @@ impl AppState {
     pub fn delete_enabled(&self) -> bool {
         self.selected_object_index.is_some() && self.can_edit()
     }
+
+    /// Whether the class or review-status filter hides any image.
+    pub fn filter_active(&self) -> bool {
+        !self.filter_classes.is_empty() || self.status_filter != StatusFilter::All
+    }
+
+    /// Whether an image passes the class filter and the review-status filter.
+    pub fn image_matches_filter(&self, image_path: &str) -> bool {
+        let classes_match = self.filter_classes.is_empty()
+            || self.class_index.get(image_path).is_some_and(|ids| {
+                match self.filter_mode {
+                    FilterMode::Any => {
+                        ids.iter().any(|id| self.filter_classes.contains(id))
+                    }
+                    FilterMode::All => {
+                        self.filter_classes.iter().all(|id| ids.contains(id))
+                    }
+                }
+            });
+        let wanted = match self.status_filter {
+            StatusFilter::All => return classes_match,
+            StatusFilter::Todo => "todo",
+            StatusFilter::Done => "done",
+        };
+        classes_match
+            && self
+                .review_statuses
+                .as_ref()
+                .and_then(|statuses| statuses.get(image_path))
+                .is_some_and(|status| status == wanted)
+    }
+
+    /// `(done, todo + done)` over the current image set; `None` without sidecars.
+    pub fn review_progress(&self) -> Option<(usize, usize)> {
+        let statuses = self.review_statuses.as_ref()?;
+        let count = |wanted: &str| statuses.values().filter(|s| *s == wanted).count();
+        let done = count("done");
+        Some((done, done + count("todo")))
+    }
+
+    /// The review hint of every current label, in label order.
+    pub fn label_hints(&self) -> Vec<Option<&InstanceHint>> {
+        match_hints(&self.current_labels, &self.hints)
+    }
+}
+
+/// Give each label the first hint whose box equals the label's own
+/// normalized box. New labels and labels with edited geometry get none.
+pub fn match_hints<'a>(
+    labels: &[LabelObject],
+    hints: &'a [InstanceHint],
+) -> Vec<Option<&'a InstanceHint>> {
+    labels
+        .iter()
+        .map(|label| {
+            let own = normalized_box(label);
+            hints.iter().find(|hint| {
+                hint.bbox
+                    .iter()
+                    .zip(own)
+                    .all(|(a, b)| (a - b).abs() <= HINT_BOX_TOLERANCE)
+            })
+        })
+        .collect()
+}
+
+/// `[x_min, y_min, x_max, y_max]` of a label, normalized.
+fn normalized_box(label: &LabelObject) -> [f32; 4] {
+    let coords = &label.normalized_coords;
+    if label.label_type == LabelType::Bbox
+        && let [cx, cy, w, h] = coords[..]
+    {
+        return [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0];
+    }
+    let (mut min, mut max) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for (i, &value) in coords.iter().enumerate() {
+        min[i % 2] = min[i % 2].min(value);
+        max[i % 2] = max[i % 2].max(value);
+    }
+    [min[0], min[1], max[0], max[1]]
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,11 +254,15 @@ pub struct LoadedImage {
     pub label_path: PathBuf,
     pub image_dimensions: ImageDimensions,
     pub labels: Vec<LabelObject>,
+    /// Server time the image was loaded at (web UI only).
+    pub visit_started: Option<u64>,
+    /// Review hints from the image's sidecar (web UI only).
+    pub hints: Vec<InstanceHint>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEffect {
-    PersistLabels { image_path: PathBuf, labels: Vec<LabelObject> },
+    PersistLabels { image_path: PathBuf, labels: Vec<LabelObject>, edit: LabelEdit },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +271,8 @@ pub enum EditOperation {
     ChangeLabelClass,
     DeleteLabel,
     FinishDrawing,
+    EditVertex,
+    Undo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +333,37 @@ pub enum AppAction {
     },
     ClearClassFilter,
     SetFilterMode(FilterMode),
+    /// Select the next (or previous) red, then yellow, hinted label.
+    SelectFlagged {
+        forward: bool,
+    },
+    ToggleHints,
+    ReviewStatusesLoaded(Option<HashMap<String, String>>),
+    ReviewStatusChanged {
+        image_path: String,
+        status: String,
+    },
+    SetStatusFilter(StatusFilter),
+    SelectVertex(Option<usize>),
+    /// Move a polygon vertex (pixel coordinates, clamped to the image).
+    MoveVertex {
+        label_index: usize,
+        vertex: usize,
+        point: Point,
+    },
+    /// Insert a polygon vertex at position `at` (before the vertex there).
+    InsertVertex {
+        label_index: usize,
+        at: usize,
+        point: Point,
+    },
+    /// Remove a polygon vertex; polygons keep at least 3.
+    DeleteVertex {
+        label_index: usize,
+        vertex: usize,
+    },
+    /// Revert the last label edit of this visit.
+    Undo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,6 +435,8 @@ where
             label_path,
             image_dimensions: ImageDimensions { width, height },
             labels,
+            visit_started: None,
+            hints: Vec::new(),
         })
     }
 
@@ -303,12 +458,28 @@ pub fn apply_action(
     state: &mut AppState,
     action: AppAction,
 ) -> Result<ActionResult, AppError> {
+    let selected_before = state.selected_object_index;
+    let undo_snapshot = matches!(
+        action,
+        AppAction::ChangeLabelClass { .. }
+            | AppAction::DeleteSelectedLabel
+            | AppAction::DeleteLabel { .. }
+            | AppAction::FinishDrawing
+            | AppAction::MoveVertex { .. }
+            | AppAction::InsertVertex { .. }
+            | AppAction::DeleteVertex { .. }
+    )
+    .then(|| state.current_labels.clone());
+
     let result = match action {
         AppAction::ImageLoaded(loaded) => {
             state.current_image_path = Some(loaded.image_path);
             state.current_label_path = Some(loaded.label_path);
             state.image_dimensions = Some(loaded.image_dimensions);
             state.current_labels = loaded.labels;
+            state.visit_started = loaded.visit_started;
+            state.hints = loaded.hints;
+            state.undo_stack.clear();
             state.selected_object_index = None;
             state.interaction_mode = InteractionMode::Edit;
             state.drawing_vertices.clear();
@@ -320,6 +491,9 @@ pub fn apply_action(
         }
         AppAction::ImageCleared => {
             state.current_labels.clear();
+            state.hints.clear();
+            state.visit_started = None;
+            state.undo_stack.clear();
             state.current_label_path = None;
             state.current_image_path = None;
             state.image_dimensions = None;
@@ -432,6 +606,7 @@ pub fn apply_action(
         }
         AppAction::CancelDrawing => {
             state.drawing_vertices.clear();
+            state.selected_vertex = None;
             state.interaction_mode = InteractionMode::Edit;
             ActionResult::applied()
         }
@@ -439,11 +614,15 @@ pub fn apply_action(
         AppAction::ChangeLabelClass { label_index, class_id } => {
             change_label_class(state, label_index, class_id)
         }
+        // The Delete key: removes the selected vertex if there is one,
+        // otherwise the selected object.
         AppAction::DeleteSelectedLabel => {
-            if let Some(label_index) = state.selected_object_index {
-                delete_label_by_index(state, label_index)
-            } else {
-                ActionResult::applied()
+            match (state.selected_object_index, state.selected_vertex) {
+                (Some(label_index), Some(vertex)) => {
+                    delete_vertex(state, label_index, vertex)?
+                }
+                (Some(label_index), None) => delete_label_by_index(state, label_index),
+                (None, _) => ActionResult::applied(),
             }
         }
         AppAction::DeleteLabel { label_index } => {
@@ -491,10 +670,186 @@ pub fn apply_action(
             state.filter_mode = mode;
             ActionResult::applied()
         }
+        AppAction::SelectFlagged { forward } => {
+            select_flagged(state, forward);
+            ActionResult::applied()
+        }
+        AppAction::ToggleHints => {
+            state.show_hints = !state.show_hints;
+            ActionResult::applied()
+        }
+        AppAction::ReviewStatusesLoaded(statuses) => {
+            state.review_statuses = statuses;
+            ActionResult::applied()
+        }
+        AppAction::ReviewStatusChanged { image_path, status } => {
+            if let Some(statuses) = state.review_statuses.as_mut() {
+                statuses.insert(image_path, status);
+            }
+            ActionResult::applied()
+        }
+        AppAction::SetStatusFilter(filter) => {
+            state.status_filter = filter;
+            ActionResult::applied()
+        }
+        AppAction::SelectVertex(vertex) => {
+            state.selected_vertex = vertex;
+            ActionResult::applied()
+        }
+        AppAction::MoveVertex { label_index, vertex, point } => {
+            let point = clamp_to_image(state, point);
+            edit_polygon(state, label_index, |points| {
+                points.get_mut(vertex).map(|old| *old = point).is_some()
+            })?
+        }
+        AppAction::InsertVertex { label_index, at, point } => {
+            let point = clamp_to_image(state, point);
+            let result = edit_polygon(state, label_index, |points| {
+                let fits = at <= points.len();
+                if fits {
+                    points.insert(at, point);
+                }
+                fits
+            })?;
+            if !result.effects.is_empty() {
+                state.selected_vertex = Some(at);
+            }
+            result
+        }
+        AppAction::DeleteVertex { label_index, vertex } => {
+            delete_vertex(state, label_index, vertex)?
+        }
+        AppAction::Undo => undo(state),
     };
 
+    let saved_edit = result.effects.iter().any(|effect| {
+        matches!(effect, AppEffect::PersistLabels { edit, .. } if *edit != LabelEdit::Undone)
+    });
+    if let Some(labels) = undo_snapshot
+        && saved_edit
+    {
+        state.undo_stack.push(labels);
+        if state.undo_stack.len() > UNDO_LIMIT {
+            state.undo_stack.remove(0);
+        }
+    }
+    if state.selected_object_index != selected_before {
+        state.selected_vertex = None;
+    }
     sync_status(state);
     Ok(result)
+}
+
+fn clamp_to_image(state: &AppState, point: Point) -> Point {
+    match state.image_dimensions {
+        Some(dims) => Point::new(
+            point.x.clamp(0.0, dims.width as f32),
+            point.y.clamp(0.0, dims.height as f32),
+        ),
+        None => point,
+    }
+}
+
+/// Change the vertices of a polygon label; `edit` returns `false` to leave it.
+fn edit_polygon(
+    state: &mut AppState,
+    label_index: usize,
+    edit: impl FnOnce(&mut Vec<Point>) -> bool,
+) -> Result<ActionResult, AppError> {
+    if state.is_locked() {
+        state.status.error_text =
+            Some(String::from("Unlock editing to edit vertices."));
+        return Ok(ActionResult::blocked(EditOperation::EditVertex));
+    }
+    let Some(dims) = state.image_dimensions else {
+        return Err(AppError::NoImageLoaded);
+    };
+    let Some(label) = state.current_labels.iter_mut().find(|label| {
+        label.index == label_index && label.label_type == LabelType::Polygon
+    }) else {
+        return Ok(ActionResult::applied());
+    };
+    let mut points = label.pixel_points.clone();
+    if !edit(&mut points) {
+        return Ok(ActionResult::applied());
+    }
+    let pixels = points.iter().map(|point| (point.x, point.y)).collect::<Vec<_>>();
+    let visible = label.visible;
+    *label = create_label_from_pixels(
+        &pixels,
+        dims.width,
+        dims.height,
+        label.class_id,
+        label.index,
+    )?;
+    label.visible = visible;
+    state.status.error_text = None;
+    Ok(save_effect_for_current_image(state, LabelEdit::GeometryChanged))
+}
+
+fn delete_vertex(
+    state: &mut AppState,
+    label_index: usize,
+    vertex: usize,
+) -> Result<ActionResult, AppError> {
+    let mut too_few = false;
+    let result = edit_polygon(state, label_index, |points| {
+        too_few = points.len() <= 3;
+        let removable = !too_few && vertex < points.len();
+        if removable {
+            points.remove(vertex);
+        }
+        removable
+    })?;
+    if too_few && result.blocked.is_none() {
+        state.status.error_text =
+            Some(String::from("A polygon needs at least 3 vertices."));
+    } else if !result.effects.is_empty() {
+        state.selected_vertex = None;
+    }
+    Ok(result)
+}
+
+fn undo(state: &mut AppState) -> ActionResult {
+    if state.is_locked() {
+        state.status.error_text = Some(String::from("Unlock editing to undo."));
+        return ActionResult::blocked(EditOperation::Undo);
+    }
+    let Some(labels) = state.undo_stack.pop() else {
+        return ActionResult::applied();
+    };
+    state.current_labels = labels;
+    state.selected_object_index = None;
+    state.status.error_text = None;
+    save_effect_for_current_image(state, LabelEdit::Undone)
+}
+
+/// Select the next (or previous) flagged label: red ones first, then
+/// yellow ones, each in label order, wrapping around.
+fn select_flagged(state: &mut AppState, forward: bool) {
+    let hints = state.label_hints();
+    let flagged = ["red", "yellow"]
+        .iter()
+        .flat_map(|bucket| {
+            state.current_labels.iter().zip(&hints).filter_map(move |(label, hint)| {
+                hint.is_some_and(|hint| hint.bucket == *bucket).then_some(label.index)
+            })
+        })
+        .collect::<Vec<_>>();
+    let count = flagged.len();
+    if count == 0 {
+        return;
+    }
+    let position = state
+        .selected_object_index
+        .and_then(|selected| flagged.iter().position(|&index| index == selected));
+    let next = match (position, forward) {
+        (Some(position), true) => (position + 1) % count,
+        (Some(position), false) => (position + count - 1) % count,
+        (None, true) => 0,
+        (None, false) => count - 1,
+    };
+    state.selected_object_index = Some(flagged[next]);
 }
 
 fn finish_drawing(state: &mut AppState) -> Result<ActionResult, AppError> {
@@ -527,7 +882,7 @@ fn finish_drawing(state: &mut AppState) -> Result<ActionResult, AppError> {
     state.interaction_mode = InteractionMode::Edit;
     state.status.error_text = None;
 
-    Ok(save_effect_for_current_image(state))
+    Ok(save_effect_for_current_image(state, LabelEdit::Added))
 }
 
 fn change_label_class(
@@ -547,7 +902,7 @@ fn change_label_class(
         label.class_id = class_id;
     }
     state.status.error_text = None;
-    save_effect_for_current_image(state)
+    save_effect_for_current_image(state, LabelEdit::ClassChanged)
 }
 
 fn delete_label_by_index(state: &mut AppState, label_index: usize) -> ActionResult {
@@ -571,14 +926,15 @@ fn delete_label_by_index(state: &mut AppState, label_index: usize) -> ActionResu
         }
     }
     state.status.error_text = None;
-    save_effect_for_current_image(state)
+    save_effect_for_current_image(state, LabelEdit::Deleted)
 }
 
-fn save_effect_for_current_image(state: &AppState) -> ActionResult {
+fn save_effect_for_current_image(state: &AppState, edit: LabelEdit) -> ActionResult {
     match &state.current_image_path {
         Some(image_path) => ActionResult::with_effect(AppEffect::PersistLabels {
             image_path: image_path.clone(),
             labels: state.current_labels.clone(),
+            edit,
         }),
         None => ActionResult::applied(),
     }
@@ -604,10 +960,15 @@ mod tests {
     use yoda_config::YoDaSettings;
     use yoda_data::LocalDatasetRepository;
 
+    use std::collections::HashMap;
+
+    use yoda_core::{LabelObject, LabelType, PixelBBox};
+    use yoda_data::{InstanceHint, LabelEdit};
+
     use super::{
-        AccessMode, AppAction, AppEffect, AppServices, AppState, EditOperation,
-        ImageDimensions, InteractionMode, LoadedImage, Point,
-        RepositoryBackedAppServices, apply_action,
+        AccessMode, ActionResult, AppAction, AppEffect, AppServices, AppState,
+        EditOperation, ImageDimensions, InteractionMode, LoadedImage, Point,
+        RepositoryBackedAppServices, StatusFilter, apply_action, match_hints,
     };
 
     fn sample_dataset() -> TempDir {
@@ -641,6 +1002,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let repository = LocalDatasetRepository::new(settings);
         let services = RepositoryBackedAppServices::new(repository);
@@ -671,6 +1034,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let services =
             RepositoryBackedAppServices::new(LocalDatasetRepository::new(settings));
@@ -821,6 +1186,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let services =
             RepositoryBackedAppServices::new(LocalDatasetRepository::new(settings));
@@ -847,6 +1214,8 @@ mod tests {
             host: None,
             port: 8080,
             review_csv: None,
+            sidecars: false,
+            reviewer: None,
         };
         let services =
             RepositoryBackedAppServices::new(LocalDatasetRepository::new(settings));
@@ -862,5 +1231,308 @@ mod tests {
         let written = fs::read_to_string(temp.path().join("labels/train/test2.txt"))
             .expect("read labels");
         assert!(written.starts_with("8 "));
+    }
+
+    /// test1.jpg (640 x 480), editing unlocked. Label 0: polygon with box
+    /// [0.05, 0.2, 0.3, 0.8]; label 1: square (320,240)-(448,432).
+    fn unlocked_state() -> AppState {
+        let (mut state, loaded) = load_state_for_test();
+        state.access_mode = AccessMode::Unlocked;
+        apply_action(&mut state, AppAction::ImageLoaded(loaded)).expect("load state");
+        state
+    }
+
+    fn act(state: &mut AppState, action: AppAction) -> ActionResult {
+        apply_action(state, action).expect("apply action")
+    }
+
+    fn saved_edit(result: &ActionResult) -> Option<LabelEdit> {
+        result.effects.first().map(|AppEffect::PersistLabels { edit, .. }| *edit)
+    }
+
+    fn hint(bbox: [f32; 4], bucket: &str) -> InstanceHint {
+        InstanceHint {
+            bbox,
+            bucket: bucket.into(),
+            p_correct: Some(0.5),
+            reasons: Vec::new(),
+            alt_class: None,
+        }
+    }
+
+    /// Bucket of each label's hint, `-` for none.
+    fn buckets(state: &AppState) -> String {
+        state
+            .label_hints()
+            .iter()
+            .map(|hint| hint.map_or("-", |hint| hint.bucket.as_str()))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn vertices_move_insert_and_delete() {
+        let mut state = unlocked_state();
+        let moved = act(
+            &mut state,
+            AppAction::MoveVertex {
+                label_index: 1,
+                vertex: 0,
+                point: Point::new(300.0, 200.0),
+            },
+        );
+        assert_eq!(saved_edit(&moved), Some(LabelEdit::GeometryChanged));
+        let label = &state.current_labels[1];
+        assert_eq!(label.pixel_points[0], Point::new(300.0, 200.0));
+        assert_eq!(&label.normalized_coords[..2], &[300.0 / 640.0, 200.0 / 480.0]);
+        assert_eq!(label.pixel_bbox, PixelBBox::new(300.0, 200.0, 148.0, 232.0));
+
+        act(
+            &mut state,
+            AppAction::InsertVertex {
+                label_index: 1,
+                at: 1,
+                point: Point::new(380.0, 230.0),
+            },
+        );
+        assert_eq!(state.current_labels[1].pixel_points.len(), 5);
+        assert_eq!(state.current_labels[1].pixel_points[1], Point::new(380.0, 230.0));
+        assert_eq!(state.selected_vertex, Some(1));
+
+        let deleted =
+            act(&mut state, AppAction::DeleteVertex { label_index: 1, vertex: 1 });
+        assert_eq!(saved_edit(&deleted), Some(LabelEdit::GeometryChanged));
+        assert_eq!(state.current_labels[1].pixel_points.len(), 4);
+        assert_eq!(state.selected_vertex, None);
+    }
+
+    #[test]
+    fn vertices_are_clamped_to_the_image() {
+        let mut state = unlocked_state();
+        act(
+            &mut state,
+            AppAction::MoveVertex {
+                label_index: 1,
+                vertex: 2,
+                point: Point::new(-50.0, 900.0),
+            },
+        );
+        assert_eq!(state.current_labels[1].pixel_points[2], Point::new(0.0, 480.0));
+        act(
+            &mut state,
+            AppAction::InsertVertex {
+                label_index: 1,
+                at: 0,
+                point: Point::new(700.0, -1.0),
+            },
+        );
+        assert_eq!(state.current_labels[1].pixel_points[0], Point::new(640.0, 0.0));
+    }
+
+    #[test]
+    fn polygons_keep_at_least_three_vertices() {
+        let mut state = unlocked_state();
+        act(&mut state, AppAction::DeleteVertex { label_index: 1, vertex: 0 });
+        assert_eq!(state.current_labels[1].pixel_points.len(), 3);
+        let refused =
+            act(&mut state, AppAction::DeleteVertex { label_index: 1, vertex: 0 });
+        assert!(refused.effects.is_empty());
+        assert_eq!(state.current_labels[1].pixel_points.len(), 3);
+        assert!(state.status.error_text.is_some());
+    }
+
+    #[test]
+    fn delete_key_removes_the_selected_vertex_before_the_object() {
+        let mut state = unlocked_state();
+        act(&mut state, AppAction::SelectLabel { label_index: Some(1) });
+        act(&mut state, AppAction::SelectVertex(Some(0)));
+        act(&mut state, AppAction::DeleteSelectedLabel);
+        assert_eq!(state.current_labels.len(), 2);
+        assert_eq!(state.current_labels[1].pixel_points.len(), 3);
+        assert_eq!(state.selected_vertex, None);
+
+        act(&mut state, AppAction::DeleteSelectedLabel);
+        assert_eq!(state.current_labels.len(), 1);
+    }
+
+    #[test]
+    fn vertex_edits_need_unlocked_editing() {
+        let mut state = unlocked_state();
+        state.access_mode = AccessMode::Locked;
+        let result = act(
+            &mut state,
+            AppAction::MoveVertex {
+                label_index: 1,
+                vertex: 0,
+                point: Point::new(1.0, 1.0),
+            },
+        );
+        assert_eq!(result.blocked, Some(EditOperation::EditVertex));
+        let undo = act(&mut state, AppAction::Undo);
+        assert_eq!(undo.blocked, Some(EditOperation::Undo));
+    }
+
+    #[test]
+    fn undo_reverts_each_kind_of_edit() {
+        let mut state = unlocked_state();
+        let original = state.current_labels.clone();
+        let edits = [
+            AppAction::ChangeLabelClass { label_index: 0, class_id: 9 },
+            AppAction::DeleteLabel { label_index: 0 },
+            AppAction::MoveVertex {
+                label_index: 0,
+                vertex: 0,
+                point: Point::new(1.0, 1.0),
+            },
+            AppAction::InsertVertex {
+                label_index: 0,
+                at: 0,
+                point: Point::new(2.0, 2.0),
+            },
+            AppAction::DeleteVertex { label_index: 0, vertex: 0 },
+        ];
+        for action in edits {
+            let before = state.current_labels.clone();
+            act(&mut state, action);
+            assert_ne!(state.current_labels, before);
+            let undone = act(&mut state, AppAction::Undo);
+            assert_eq!(saved_edit(&undone), Some(LabelEdit::Undone));
+            assert_eq!(state.current_labels, before);
+        }
+
+        act(&mut state, AppAction::SetInteractionMode(InteractionMode::Draw));
+        for (x, y) in [(10.0, 10.0), (20.0, 10.0), (20.0, 20.0)] {
+            act(&mut state, AppAction::AddDrawingVertex(Point::new(x, y)));
+        }
+        act(&mut state, AppAction::FinishDrawing);
+        assert_eq!(state.current_labels.len(), 3);
+        act(&mut state, AppAction::Undo);
+        assert_eq!(state.current_labels, original);
+
+        // Nothing left to undo.
+        assert!(act(&mut state, AppAction::Undo).effects.is_empty());
+    }
+
+    #[test]
+    fn undo_walks_back_at_least_twenty_steps() {
+        let mut state = unlocked_state();
+        let original = state.current_labels.clone();
+        for class_id in 0..25 {
+            act(&mut state, AppAction::ChangeLabelClass { label_index: 1, class_id });
+        }
+        for _ in 0..25 {
+            act(&mut state, AppAction::Undo);
+        }
+        assert_eq!(state.current_labels, original);
+    }
+
+    #[test]
+    fn undo_history_is_dropped_when_another_image_opens() {
+        let mut state = unlocked_state();
+        act(&mut state, AppAction::DeleteLabel { label_index: 0 });
+        assert_eq!(state.undo_stack.len(), 1);
+        let (_, other) = load_state_for_test();
+        act(&mut state, AppAction::ImageLoaded(other));
+        assert!(state.undo_stack.is_empty());
+        assert!(act(&mut state, AppAction::Undo).effects.is_empty());
+    }
+
+    #[test]
+    fn hints_stay_on_untouched_instances() {
+        let mut state = unlocked_state();
+        state.hints = vec![
+            hint([0.05, 0.2, 0.3, 0.8], "red"),
+            hint([0.5, 0.5, 0.7, 0.9], "yellow"),
+            // Same box as the previous hint: the first match wins.
+            hint([0.5, 0.5, 0.7, 0.9], "green"),
+        ];
+        assert_eq!(buckets(&state), "red,yellow");
+
+        act(&mut state, AppAction::ChangeLabelClass { label_index: 1, class_id: 7 });
+        assert_eq!(buckets(&state), "red,yellow", "class change keeps the hint");
+
+        act(&mut state, AppAction::DeleteLabel { label_index: 0 });
+        assert_eq!(buckets(&state), "yellow", "deleting a neighbor keeps the hint");
+
+        act(
+            &mut state,
+            AppAction::MoveVertex {
+                label_index: 0,
+                vertex: 0,
+                point: Point::new(300.0, 240.0),
+            },
+        );
+        assert_eq!(buckets(&state), "-", "moved vertex: no match");
+    }
+
+    #[test]
+    fn hints_match_bbox_labels_by_their_corners() {
+        let label = LabelObject {
+            index: 0,
+            class_id: 1,
+            label_type: LabelType::Bbox,
+            normalized_coords: vec![0.5, 0.5, 0.4, 0.6],
+            pixel_points: Vec::new(),
+            pixel_bbox: PixelBBox::new(0.0, 0.0, 1.0, 1.0),
+            visible: true,
+        };
+        let hints = [hint([0.3, 0.2, 0.70005, 0.8], "red")];
+        assert!(match_hints(&[label], &hints)[0].is_some());
+    }
+
+    #[test]
+    fn g_cycles_red_then_yellow_instances() {
+        let mut state = unlocked_state();
+        state.hints = vec![
+            hint([0.05, 0.2, 0.3, 0.8], "yellow"),
+            hint([0.5, 0.5, 0.7, 0.9], "red"),
+        ];
+        let mut select = |forward| {
+            act(&mut state, AppAction::SelectFlagged { forward });
+            state.selected_object_index
+        };
+        assert_eq!(select(true), Some(1));
+        assert_eq!(select(true), Some(0));
+        assert_eq!(select(true), Some(1));
+        assert_eq!(select(false), Some(0));
+    }
+
+    #[test]
+    fn status_filter_and_progress_on_a_mixed_set() {
+        let paths = ["todo.jpg", "done.jpg", "auto.jpg", "none.jpg"];
+        let mut state = AppState::default();
+        assert_eq!(state.review_progress(), None, "sidecars off");
+        act(
+            &mut state,
+            AppAction::ReviewStatusesLoaded(Some(HashMap::from([
+                (String::from("todo.jpg"), String::from("todo")),
+                (String::from("done.jpg"), String::from("done")),
+                (String::from("auto.jpg"), String::from("auto")),
+            ]))),
+        );
+        assert_eq!(state.review_progress(), Some((1, 2)));
+
+        let shown = |state: &AppState| {
+            paths
+                .into_iter()
+                .filter(|path| state.image_matches_filter(path))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&state), paths);
+        act(&mut state, AppAction::SetStatusFilter(StatusFilter::Todo));
+        assert!(state.filter_active());
+        assert_eq!(shown(&state), ["todo.jpg"]);
+        act(&mut state, AppAction::SetStatusFilter(StatusFilter::Done));
+        assert_eq!(shown(&state), ["done.jpg"]);
+
+        act(
+            &mut state,
+            AppAction::ReviewStatusChanged {
+                image_path: String::from("todo.jpg"),
+                status: String::from("done"),
+            },
+        );
+        assert_eq!(shown(&state), ["todo.jpg", "done.jpg"]);
+        assert_eq!(state.review_progress(), Some((2, 2)));
     }
 }
