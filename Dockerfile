@@ -40,28 +40,36 @@ FROM --platform=$BUILDPLATFORM rust:1-slim AS builder
 ARG DEPLOY_PLATFORM
 WORKDIR /app
 
-# crossbuild-essential-amd64 provides the x86_64-linux-gnu-gcc cross toolchain
-# (a no-op extra if the build host is already amd64).
-RUN apt-get update && apt-get install -y build-essential pkg-config libssl-dev crossbuild-essential-amd64
+# Install the cross toolchain for DEPLOY_PLATFORM (no-op extra on matching host).
+RUN case "$DEPLOY_PLATFORM" in \
+      linux/amd64) pkg=crossbuild-essential-amd64 ;; \
+      linux/arm64) pkg=crossbuild-essential-arm64 ;; \
+      *) echo "Unsupported DEPLOY_PLATFORM: $DEPLOY_PLATFORM" >&2; exit 1 ;; \
+    esac && \
+    apt-get update && apt-get install -y build-essential pkg-config libssl-dev "$pkg"
 
 # Copy workspace sources
 COPY . .
 
 # Must run after COPY: rust-toolchain.toml pins the toolchain rustup resolves
 # here, so the target needs to be added to that toolchain, not the image default.
-RUN rustup target add x86_64-unknown-linux-gnu
-
-ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
-ENV PKG_CONFIG_ALLOW_CROSS=1
-
-# Build the server binary with frontend assets available
-# The server expects public/ to be adjacent to the binary at runtime
-RUN cargo build --release --target x86_64-unknown-linux-gnu -p yoda-web --features server
-
-# Copy the built public assets to be adjacent to the binary in the runtime image
-RUN mkdir -p /app/yoda-web-release && \
-    cp /app/target/x86_64-unknown-linux-gnu/release/yoda-web /app/yoda-web-release/
+# The server expects public/ to be adjacent to the binary at runtime.
+RUN case "$DEPLOY_PLATFORM" in \
+      linux/amd64) \
+        target=x86_64-unknown-linux-gnu; \
+        export CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc; \
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc ;; \
+      linux/arm64) \
+        target=aarch64-unknown-linux-gnu; \
+        export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc; \
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc ;; \
+      *) echo "Unsupported DEPLOY_PLATFORM: $DEPLOY_PLATFORM" >&2; exit 1 ;; \
+    esac && \
+    export PKG_CONFIG_ALLOW_CROSS=1 && \
+    rustup target add "$target" && \
+    cargo build --release --target "$target" -p yoda-web --features server && \
+    mkdir -p /app/yoda-web-release && \
+    cp "/app/target/$target/release/yoda-web" /app/yoda-web-release/
 
 COPY --from=frontend-builder /app/web-public /app/yoda-web-release/public
 
