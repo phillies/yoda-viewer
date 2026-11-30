@@ -219,18 +219,19 @@ impl ReviewList {
 
     /// Class index covering only the listed images, read from their label files.
     pub fn class_index(&self) -> ClassIndex {
-        ClassIndex {
-            entries: self
-                .entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.image_path.clone(),
-                        extract_class_ids_from_label_file(&entry.label_abs),
-                    )
-                })
-                .collect(),
-        }
+        // In memory only: the SQLite cache tracks the mirrored label paths.
+        let mut index = ClassIndex::default();
+        index.entries = self
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.image_path.clone(),
+                    extract_class_ids_from_label_file(&entry.label_abs),
+                )
+            })
+            .collect();
+        index
     }
 
     /// Tree containing only the listed images and their ancestor folders, in

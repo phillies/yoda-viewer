@@ -6,9 +6,9 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Query};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use dioxus_server::{DioxusRouterExt, FullstackState, ServeConfig};
 use serde::{Deserialize, Serialize};
@@ -20,9 +20,9 @@ use yoda_config::{
 };
 use yoda_core::{LabelObject, RenderOptions, render_labels_to_svg};
 use yoda_data::{
-    ClassIndex, DatasetRepository, FlatIndex, FlatNode, LocalDatasetRepository,
-    NodeKind, ReviewList, TreeNode, extract_class_ids, map_image_to_label_path,
-    scan_dataset_tree,
+    ClassIndex, DatasetRepository, DatasetStats, FlatIndex, FlatNode,
+    LocalDatasetRepository, NodeKind, RefreshStats, ReviewList, TreeNode,
+    extract_class_ids, map_image_to_label_path, scan_dataset_tree,
 };
 use yoda_ui::{PAN_ZOOM_SCRIPT, RootApp};
 
@@ -112,7 +112,6 @@ function yodaClearReview() {
 }
 "#;
 
-const CLASS_INDEX_CACHE_FILE: &str = ".yoda_class_index.json";
 /// Maximum number of review CSV warnings logged individually or sent to the UI.
 const MAX_REVIEW_WARNINGS: usize = 20;
 /// Upper bound for an uploaded review CSV (axum's default limit is 2 MiB).
@@ -189,27 +188,23 @@ impl DatasetView {
     /// Record the classes of a freshly saved label file in the class indexes.
     ///
     /// `mirrored` tells whether the full dataset reads the same label file,
-    /// i.e. the review CSV did not point this image somewhere else.
+    /// i.e. the review CSV did not point this image somewhere else. The
+    /// SQLite cache is keyed by label mtime/size, so a full dataset that is
+    /// not loaded right now picks the change up when it is built.
     fn record_saved_classes(
         &mut self,
-        cache_path: &Path,
         image_rel: &str,
+        label_path: &Path,
         class_ids: Vec<u32>,
         mirrored: bool,
     ) {
-        self.active.class_index.entries.insert(image_rel.to_owned(), class_ids.clone());
-        if self.review.is_none() {
-            let _ = self.active.class_index.save_to_disk(cache_path);
-        } else if mirrored {
-            // The active index only covers the review list, so it must not
-            // replace the full-dataset cache. Patch just this image's entry.
-            if let Some(full) = self.parked_full.as_mut() {
-                full.class_index
-                    .entries
-                    .insert(image_rel.to_owned(), class_ids.clone());
-            }
-            let _ = ClassIndex::patch_cache_file(cache_path, image_rel, class_ids);
+        if self.review.is_some()
+            && mirrored
+            && let Some(full) = self.parked_full.as_mut()
+        {
+            full.class_index.update_entry(image_rel, label_path, class_ids.clone());
         }
+        self.active.class_index.update_entry(image_rel, label_path, class_ids);
     }
 }
 
@@ -248,6 +243,28 @@ impl BackendState {
 
     fn write_view(&self) -> RwLockWriteGuard<'_, DatasetView> {
         self.view.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Rescan the image tree and re-sync the class index with the label files.
+    fn refresh_index(&self) -> RefreshStats {
+        let flat = Arc::new(scan_dataset_tree(&self.image_root));
+        let mut guard = self.write_view();
+        let view = &mut *guard;
+        if let Some(review) = &view.review {
+            // A review list's tree is fixed by its CSV: re-read its label files
+            // and rescan the full dataset when the list is cleared.
+            view.active.class_index = review.list.class_index();
+            view.parked_full = None;
+            let total = view.active.class_index.entries.len();
+            return RefreshStats { total, rescanned: total, removed: 0 };
+        }
+        let stats = view.active.class_index.refresh(
+            &self.image_root,
+            self.repository.label_root(),
+            &flat,
+        );
+        view.active.flat_index = flat;
+        stats
     }
 
     /// Services that read labels the way the active view does.
@@ -642,6 +659,8 @@ where
         .route("/tree/status", get(tree_status))
         .route("/tree/flat", get(tree_flat))
         .route("/image", get(image_bytes))
+        .route("/image/thumbnail", get(image_thumbnail))
+        .route("/stats", get(stats_handler))
         .route("/image/metadata", get(image_metadata))
         .route("/labels", get(load_labels).put(save_labels))
         .route("/class-map", get(class_map))
@@ -654,6 +673,7 @@ where
                 .delete(clear_review)
                 .layer(DefaultBodyLimit::max(MAX_REVIEW_UPLOAD_BYTES)),
         )
+        .route("/index/refresh", post(refresh_index_handler))
         .layer(Extension(state))
 }
 
@@ -769,8 +789,82 @@ async fn image_metadata(
     }))
 }
 
+fn file_etag(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let nanos =
+        meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("\"{:x}-{:x}\"", meta.len(), nanos))
+}
+
+fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
+}
+
+fn cached_response(
+    headers: &HeaderMap,
+    etag: Option<String>,
+    content_type: &'static str,
+    body: impl FnOnce() -> Result<Vec<u8>, ApiError>,
+) -> Result<Response, ApiError> {
+    let etag_value = etag.as_deref().and_then(|e| HeaderValue::from_str(e).ok());
+    if let Some(etag) = &etag
+        && not_modified(headers, etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        if let Some(value) = etag_value {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+        return Ok(response);
+    }
+    let mut response =
+        ([(header::CONTENT_TYPE, HeaderValue::from_static(content_type))], body()?)
+            .into_response();
+    if let Some(value) = etag_value {
+        response.headers_mut().insert(header::ETAG, value);
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+    }
+    Ok(response)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ThumbnailQuery {
+    image_path: String,
+    size: Option<u32>,
+}
+
+async fn image_thumbnail(
+    Extension(state): Extension<Arc<BackendState>>,
+    headers: HeaderMap,
+    Query(query): Query<ThumbnailQuery>,
+) -> Result<Response, ApiError> {
+    let image_path = resolve_path(&state.image_root, &query.image_path)?;
+    if !is_image_path(&image_path) {
+        return Err(ApiError::bad_request("unsupported image extension"));
+    }
+    ensure_file(&image_path)?;
+    let size = query.size.unwrap_or(160).clamp(32, 512);
+    let etag = file_etag(&image_path)
+        .map(|e| format!("{}-t{size}\"", e.trim_end_matches('"')));
+    cached_response(&headers, etag, "image/jpeg", || {
+        state.repository.thumbnail_bytes(&image_path, size).map_err(ApiError::from)
+    })
+}
+
+async fn stats_handler(
+    Extension(state): Extension<Arc<BackendState>>,
+) -> Result<Json<DatasetStats>, ApiError> {
+    Ok(Json(state.read_view().active.class_index.stats()))
+}
+
 async fn image_bytes(
     Extension(state): Extension<Arc<BackendState>>,
+    headers: HeaderMap,
     Query(query): Query<ImagePathQuery>,
 ) -> Result<Response, ApiError> {
     let image_path = resolve_path(&state.image_root, &query.image_path)?;
@@ -781,12 +875,10 @@ async fn image_bytes(
         )));
     }
     ensure_file(&image_path)?;
-    tracing::info!(image_path = %image_path.display(), "serving image bytes");
-    let bytes = state.repository.image_bytes(&image_path)?;
     let content_type = mime_type_for_image(&image_path);
-
-    Ok(([(header::CONTENT_TYPE, HeaderValue::from_static(content_type))], bytes)
-        .into_response())
+    cached_response(&headers, file_etag(&image_path), content_type, || {
+        Ok(state.repository.image_bytes(&image_path)?)
+    })
 }
 
 async fn load_labels(
@@ -817,7 +909,6 @@ async fn save_labels(
     ensure_file(&image_path)?;
     tracing::info!(image_path = %image_path.display(), label_count = payload.labels.len(), "persisting image labels");
     let image_rel = dataset_relative_path(&state.image_root, &image_path);
-    let cache_path = state.repository.label_root().join(CLASS_INDEX_CACHE_FILE);
 
     // Hold the lock for the whole save so the review list cannot be swapped
     // between choosing the label file and updating the class index.
@@ -825,11 +916,12 @@ async fn save_labels(
         let mut view = state.write_view();
         let repository = view.repository(&state.repository).clone();
         let mirrored = uses_mirrored_label(&repository, &state.image_root, &image_path);
+        let label_path = repository.label_path_for_image(&image_path)?;
         let services = RepositoryBackedAppServices::new(repository);
         services.persist_labels(&image_path, &payload.labels)?;
         view.record_saved_classes(
-            &cache_path,
             &image_rel,
+            &label_path,
             extract_class_ids(&payload.labels),
             mirrored,
         );
@@ -861,6 +953,14 @@ async fn color_map(
         tuples.into_iter().map(|(class_id, (r, g, b))| (class_id, [r, g, b])).collect();
 
     Ok(Json(ColorMapResponse { color_map }))
+}
+
+async fn refresh_index_handler(
+    Extension(state): Extension<Arc<BackendState>>,
+) -> Result<Json<RefreshStats>, ApiError> {
+    let stats = run_blocking(move || Ok(state.refresh_index())).await?;
+    tracing::info!(?stats, "index refreshed");
+    Ok(Json(stats))
 }
 
 async fn class_index_handler(
@@ -1676,6 +1776,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_endpoint_supports_etag_revalidation() {
+        let temp = sample_dataset();
+        let app = build_api_router(settings_for(&temp)).expect("build router");
+        let uri = "/api/image?image_path=train/test2.png";
+        let first = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let etag = first.headers().get("etag").expect("etag").clone();
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("if-none-match", etag)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn thumbnail_endpoint_returns_small_jpeg_and_caches_it() {
+        let temp = sample_dataset();
+        let app = build_api_router(settings_for(&temp)).expect("build router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/image/thumbnail?image_path=train/test1.jpg&size=64")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            to_bytes(response.into_body(), usize::MAX).await.expect("body bytes");
+        let decoded = image::load_from_memory(&body).expect("decode thumbnail");
+        assert_eq!(decoded.width(), 64);
+        assert!(temp.path().join("labels/.yoda_thumbs").is_dir());
+    }
+
+    #[tokio::test]
+    async fn stats_endpoint_counts_images_per_class() {
+        let temp = sample_dataset();
+        let app = build_api_router(settings_for(&temp)).expect("build router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            to_bytes(response.into_body(), usize::MAX).await.expect("body bytes");
+        let stats: yoda_data::DatasetStats =
+            serde_json::from_slice(&body).expect("parse stats");
+        assert_eq!(stats.images, 2);
+        assert_eq!(stats.images_per_class, vec![(0, 1), (1, 1)]);
+    }
+
+    #[tokio::test]
     async fn image_endpoint_returns_binary_image_bytes() {
         let temp = sample_dataset();
         let app = build_api_router(settings_for(&temp)).expect("build router");
@@ -1886,14 +2053,14 @@ mod tests {
     #[tokio::test]
     async fn review_mode_save_keeps_full_class_index_cache() {
         let (temp, settings) = review_dataset();
-        // Build the full-dataset cache first, as a normal start would.
-        let _full = build_api_router(settings_for(&temp)).expect("build full router");
-        let cache_path = temp.path().join("labels/.yoda_class_index.json");
-        let read_cache = || -> super::ClassIndex {
-            serde_json::from_str(
-                &std::fs::read_to_string(&cache_path).expect("read cache"),
+        // The full-dataset class index as a normal start would build it.
+        let read_cache = || {
+            let images = temp.path().join("images");
+            super::ClassIndex::load_or_build(
+                &images,
+                &temp.path().join("labels"),
+                &super::scan_dataset_tree(&images),
             )
-            .expect("parse cache")
         };
         assert_eq!(read_cache().entries.len(), 3);
 
@@ -1934,7 +2101,7 @@ mod tests {
             }
         };
 
-        // Mirrored label path: the full cache entry is patched in place.
+        // Mirrored label path: the full index sees the new classes.
         save("train/test1.jpg", 7).await;
         let cache = read_cache();
         assert_eq!(cache.entries.len(), 3);
