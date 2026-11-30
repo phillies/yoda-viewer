@@ -4,8 +4,22 @@ YOLO Dataset viewer — review and edit Ultralytics YOLO segmentation & bounding
 ## Build & Run
 
 ### Requirements
-- Rust 1.89+
-- `dx` CLI (Dioxus): `cargo install dioxus-cli`
+- Rust 1.89+ via [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable toolchain
+- `dx` CLI (Dioxus), same version as `dioxus` in `Cargo.toml`
+- System packages, on Ubuntu / Debian:
+
+```bash
+# Server, web bundle and tests. clang compiles the bundled SQLite to
+# WebAssembly for the browser bundle (gcc cannot target it).
+sudo apt install build-essential pkg-config libssl-dev clang
+rustup target add wasm32-unknown-unknown
+cargo install dioxus-cli --version 0.7.9 --locked
+
+# Desktop app; `cargo test --workspace` builds it too
+sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev
+```
+
+Without the desktop packages, run the tests with `cargo test --workspace --exclude yoda-desktop`.
 
 ### Web App
 ```bash
@@ -149,9 +163,9 @@ pwsh ./scripts/rust-dev.ps1 serve-desktop
 dx serve --package yoda-desktop --platform desktop
 ```
 
-Install the Dioxus CLI if not already present:
+Install the Dioxus CLI if not already present (see [Requirements](#requirements)):
 ```bash
-cargo install dioxus-cli
+cargo install dioxus-cli --version 0.7.9 --locked
 ```
 
 ## Example Usage
