@@ -9,11 +9,10 @@ YOLO Dataset viewer — review and edit Ultralytics YOLO segmentation & bounding
 - System packages, on Ubuntu / Debian:
 
 ```bash
-# Server, web bundle and tests. clang compiles the bundled SQLite to
-# WebAssembly for the browser bundle (gcc cannot target it).
-sudo apt install build-essential pkg-config libssl-dev clang
+# Server, web bundle and tests
+sudo apt install build-essential pkg-config libssl-dev
 rustup target add wasm32-unknown-unknown
-cargo install dioxus-cli --version 0.7.9 --locked
+cargo install dioxus-cli --version 0.7.10 --locked
 
 # Desktop app; `cargo test --workspace` builds it too
 sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev
@@ -165,7 +164,7 @@ dx serve --package yoda-desktop --platform desktop
 
 Install the Dioxus CLI if not already present (see [Requirements](#requirements)):
 ```bash
-cargo install dioxus-cli --version 0.7.9 --locked
+cargo install dioxus-cli --version 0.7.10 --locked
 ```
 
 ## Example Usage

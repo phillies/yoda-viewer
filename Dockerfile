@@ -8,11 +8,10 @@ FROM --platform=$BUILDPLATFORM rust:1-slim AS frontend-builder
 
 WORKDIR /app
 
-# clang compiles the bundled SQLite (yoda-data) to WebAssembly; gcc cannot.
-RUN apt-get update && apt-get install -y build-essential pkg-config libssl-dev clang
+RUN apt-get update && apt-get install -y build-essential pkg-config libssl-dev
 
 # Install Dioxus CLI for building frontend assets (same version as `dioxus`)
-RUN CARGO_BUILD_JOBS=1 cargo install dioxus-cli --version 0.7.9 --locked --debug
+RUN CARGO_BUILD_JOBS=1 cargo install dioxus-cli --version 0.7.10 --locked --debug
 
 # Copy workspace sources
 COPY . .

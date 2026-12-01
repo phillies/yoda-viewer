@@ -10,7 +10,6 @@ authors.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 csv.workspace = true
 image.workspace = true
-rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde.workspace = true
 # preserve_order: sidecars are written back with their keys in the original order.
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -18,6 +17,11 @@ sha2 = "0.10"
 thiserror.workspace = true
 yoda-config = { path = "../yoda-config" }
 yoda-core = { path = "../yoda-core" }
+
+# The SQLite class-index cache is server side only; keeping it out of the
+# browser bundle also means no C compiler for WebAssembly is needed.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile.workspace = true

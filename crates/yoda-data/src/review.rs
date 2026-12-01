@@ -221,16 +221,12 @@ impl ReviewList {
     pub fn class_index(&self) -> ClassIndex {
         // In memory only: the SQLite cache tracks the mirrored label paths.
         let mut index = ClassIndex::default();
-        index.entries = self
-            .entries
-            .iter()
-            .map(|entry| {
-                (
-                    entry.image_path.clone(),
-                    extract_class_ids_from_label_file(&entry.label_abs),
-                )
-            })
-            .collect();
+        index.entries.extend(self.entries.iter().map(|entry| {
+            (
+                entry.image_path.clone(),
+                extract_class_ids_from_label_file(&entry.label_abs),
+            )
+        }));
         index
     }
 

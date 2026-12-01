@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - write label files atomically (temporary file, then rename)
 - report label files that do not parse (HTTP 422) and refuse to overwrite them, instead of showing them as empty
+- build the SQLite class-index cache for the server only, so the browser bundle no longer contains SQLite (which made the Docker web build fail to link)
+- pin `dioxus-cli` to 0.7.10 in the Dockerfile, matching the locked `dioxus` version
 
 ## [0.3.0] - 2026-11-27
 
