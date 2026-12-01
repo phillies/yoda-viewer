@@ -105,3 +105,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY docker/sshfs-entrypoint.sh /usr/local/bin/sshfs-entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/sshfs-entrypoint.sh"]
 CMD []
+
+# A build without --target produces the plain server image (the last stage).
+FROM runtime

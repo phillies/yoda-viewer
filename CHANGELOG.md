@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - report label files that do not parse (HTTP 422) and refuse to overwrite them, instead of showing them as empty
 - build the SQLite class-index cache for the server only, so the browser bundle no longer contains SQLite (which made the Docker web build fail to link)
 - pin `dioxus-cli` to 0.7.10 in the Dockerfile, matching the locked `dioxus` version
+- make the plain server image the default Docker build target again; since the sshfs variant was added it had become the default
 
 ## [0.3.0] - 2026-11-27
 

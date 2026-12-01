@@ -50,6 +50,7 @@ All settings are read from environment variables (or a `.env` file):
 Run the container as your own user, so that the label files it writes belong to you, with the image root mounted read-only:
 
 ```bash
+docker build -t yoda-viewer .
 docker run --rm -p 8080:8080 --user "$(id -u):$(id -g)" \
   -v /path/to/images:/data/images:ro \
   -v /path/to/labels:/data/labels \
