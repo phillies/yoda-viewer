@@ -20,6 +20,23 @@ sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev
 
 Without the desktop packages, run the tests with `cargo test --workspace --exclude yoda-desktop`.
 
+On Ubuntu/Debian, `libwebkit2gtk-4.1-dev` pulls in the GTK 3, libsoup 3 and JavaScriptCoreGTK 4.1 development files. On other distributions, install their equivalents: GTK 3, WebKitGTK 4.1, libsoup 3, JavaScriptCoreGTK 4.1 and `libxdo`. The build reports the exact `pkg-config` name of anything missing.
+
+### Build
+
+```bash
+# Web server (Axum + Dioxus fullstack)
+cargo build -p yoda-web --features server --release
+
+# Desktop app
+cargo build -p yoda-desktop --release
+
+# Whole workspace (needs the desktop packages above on Linux)
+cargo build --workspace
+```
+
+Release binaries are written to `target/release/`.
+
 ### Web App
 ```bash
 cargo run -p yoda-web --features server
