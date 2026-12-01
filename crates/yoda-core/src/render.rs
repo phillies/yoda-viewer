@@ -4,6 +4,9 @@ use crate::{LabelObject, LabelType, PixelBBox, Point};
 
 const LABEL_FONT_FAMILY: &str =
     "'JetBrains Mono', 'Cascadia Code', 'Consolas', monospace";
+/// Size of the class name/id tags relative to the original design (10 px
+/// text per 640 px of image width).
+const LABEL_TEXT_SCALE: f32 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -154,8 +157,9 @@ fn render_text_label(
     label: &LabelObject,
     class_map: Option<&HashMap<u32, String>>,
     options: &RenderOptions,
-    scale: f32,
+    image_scale: f32,
 ) -> String {
+    let scale = image_scale * LABEL_TEXT_SCALE;
     let mut text_parts = Vec::new();
     if options.show_class_id {
         text_parts.push(label.class_id.to_string());
@@ -173,12 +177,13 @@ fn render_text_label(
     let text_width =
         ((text.chars().count() as f32) * char_width).max(20.0 * scale) + 8.0 * scale;
     let text_height = 16.0 * scale;
-    let font_size = (10.0 * scale).round() as u32;
+    let font_size = 10.0 * scale;
+    let corner_radius = 3.0 * scale;
     let x = label.pixel_bbox.x;
     let y = label.pixel_bbox.y;
 
     format!(
-        "<rect x=\"{x}\" y=\"{}\" width=\"{text_width}\" height=\"{text_height}\" fill=\"rgba(0,0,0,0.7)\" rx=\"3\" /><text x=\"{}\" y=\"{}\" fill=\"white\" font-size=\"{font_size}\" font-family=\"{}\">{text}</text>",
+        "<rect x=\"{x}\" y=\"{}\" width=\"{text_width}\" height=\"{text_height}\" fill=\"rgba(0,0,0,0.7)\" rx=\"{corner_radius}\" /><text x=\"{}\" y=\"{}\" fill=\"white\" font-size=\"{font_size}\" font-family=\"{}\">{text}</text>",
         y - text_height,
         x + 4.0 * scale,
         y - 4.0 * scale,
@@ -397,8 +402,9 @@ mod tests {
         );
         assert!(svg.contains("0 bumper"));
         assert!(svg.contains("1 wheel"));
-        assert!(svg.contains("width=\"56\""));
-        assert!(svg.contains("width=\"50\""));
+        // Tag width follows the text length: 8 and 7 characters.
+        assert!(svg.contains("width=\"28\""));
+        assert!(svg.contains("width=\"25\""));
         assert!(svg.contains(LABEL_FONT_FAMILY));
     }
 
@@ -464,8 +470,8 @@ mod tests {
                 ..RenderOptions::default()
             },
         );
-        // At 1920px (3x baseline of 640px), font-size should be 30 (10 * 3)
-        assert!(svg.contains("font-size=\"30\""));
+        // At 1920px (3x baseline of 640px), font-size should be 15 (5 * 3)
+        assert!(svg.contains("font-size=\"15\""));
     }
 
     #[test]
@@ -482,7 +488,7 @@ mod tests {
             },
         );
         // Images smaller than 640px baseline should still use the baseline font-size
-        assert!(svg.contains("font-size=\"10\""));
+        assert!(svg.contains("font-size=\"5\""));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 name = "yoda-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
@@ -10,12 +11,14 @@ dioxus.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-time.workspace = true
 urlencoding.workspace = true
-web-sys.workspace = true
 yoda-app = { path = "../yoda-app" }
 yoda-core = { path = "../yoda-core" }
 yoda-data = { path = "../yoda-data" }
+
+# Only used to resolve the page origin in the browser build.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys.workspace = true
 
 [lints]
 workspace = true
